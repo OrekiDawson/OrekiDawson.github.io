@@ -119,9 +119,7 @@ jobs:
           echo "$jobs" | jq -e '
             [.jobs[] | select(.name == "Mobile Chromium smoke" and .conclusion == "success")] | length == 1
           ' >/dev/null || { echo "::error::Mobile Chromium not PASS"; exit 1; }
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "ci_run_id=$CI_RUN" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "sha=$SHA" "ci_run_id=$CI_RUN" "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "::notice::PASS：已批准 Web SHA $SHA / Web CI $CI_RUN 通过部署门禁"
       - name: 避免延迟到达的自动发布覆盖较新版本
         id: release_order

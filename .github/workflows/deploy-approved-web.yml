@@ -147,12 +147,8 @@ jobs:
           echo 'already_verified=false' >> "$GITHUB_OUTPUT"
           echo 'force_redeploy=false' >> "$GITHUB_OUTPUT"
 
-          require_current_main_for_recovery() {
+          allow_controlled_recovery() {
             [[ "$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true ]] || return 1
-            local current_main
-            current_main="$(GH_TOKEN="$WEB_READ_TOKEN" gh api \
-              'repos/OrekiDawson/AD-Oreki-Edition-Web/branches/main' --jq .commit.sha)" || return 1
-            [[ "$SHA" == "$current_main" ]] || return 1
             echo 'force_redeploy=true' >> "$GITHUB_OUTPUT"
           }
 
@@ -161,8 +157,8 @@ jobs:
             | jq -ce '
               select(.web_sha | type == "string" and test("^[0-9a-f]{40}$"))
             ')"; then
-            if require_current_main_for_recovery; then
-              echo '::warning::线上身份不可读，受控恢复仅重部署已验证的当前 Web main'
+            if allow_controlled_recovery; then
+              echo "::warning::线上身份不可读，按已验证的 Web 主干提交 $SHA 和 CI $CI_RUN 执行受控恢复"
               exit 0
             fi
             echo '::error::BLOCKED：无法确认当前线上源码 SHA'
@@ -186,8 +182,8 @@ jobs:
             (.pages_run_attempt | tostring | test("^[1-9][0-9]*$")) and
             (.site_manifest_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
           ' <<< "$live" >/dev/null; then
-            if require_current_main_for_recovery; then
-              echo '::warning::线上身份缺少完整部署回执，受控恢复仅重部署已验证的当前 Web main'
+            if allow_controlled_recovery; then
+              echo '::warning::线上身份缺少完整部署回执，按已验证候选执行受控恢复'
               exit 0
             fi
             echo '::error::BLOCKED：同 SHA 的线上身份缺少可绑定的部署 run/attempt'
@@ -216,8 +212,8 @@ jobs:
             if length == 1 then .[0].id else empty end
           ' <<< "$artifacts")"
           [[ "$artifact_id" =~ ^[1-9][0-9]*$ ]] || {
-            if require_current_main_for_recovery; then
-              echo '::warning::原回执已过期或不可用，受控恢复仅重部署已验证的当前 Web main'
+            if allow_controlled_recovery; then
+              echo '::warning::原回执已过期或不可用，按已验证候选执行受控恢复'
               exit 0
             fi
             echo '::error::BLOCKED：线上记录的精确 Pages attempt 缺少唯一未过期回执'

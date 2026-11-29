@@ -120,6 +120,22 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: _site
+      - name: 为线上移动端浏览器冒烟测试配置 Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - name: 缓存锁定版本 Chromium 和 npm 下载包
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            ~/.npm
+          key: pages-live-chromium-${{ runner.os }}-${{ runner.arch }}-node26-${{ hashFiles('web-source/package-lock.json') }}-1.65.0-v1
+      - name: 安装锁定版本线上浏览器冒烟运行器
+        working-directory: web-source
+        run: |
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium
       - name: 通过官方 GitHub Pages API 部署
         id: publish
         uses: actions/deploy-pages@v5
@@ -144,23 +160,8 @@ jobs:
           done
           echo "::error::FAIL：未能在 oreki.net 验证部署；禁止宣称生产 PASS"
           exit 1
-      - name: 为线上移动端浏览器冒烟测试配置 Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '26'
-      - name: 缓存锁定版本 Chromium 和 npm 下载包
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/.npm
-          key: pages-live-chromium-${{ runner.os }}-${{ runner.arch }}-node26-${{ hashFiles('web-source/package-lock.json') }}-1.65.0-v1
-      - name: 安装锁定版本线上浏览器冒烟运行器
-        working-directory: web-source
-        run: |
-          npm ci --ignore-scripts
-          npx playwright install --with-deps chromium
       - name: 在 Android Chrome 视口验证线上游戏
+        id: live_smoke
         working-directory: web-source
         env:
           EXPECTED_SHA: ${{ needs.gate.outputs.source_sha }}
@@ -222,6 +223,38 @@ jobs:
             await browser.close();
           }
           JS
+      - name: 记录实际 CD 结果与恢复入口
+        if: always()
+        env:
+          SHA: ${{ needs.gate.outputs.source_sha }}
+          CI_RUN: ${{ needs.gate.outputs.ci_run_id }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          LIVE_OUTCOME: ${{ steps.live_smoke.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo '### Pages CD 交付回执'
+            echo "- Web SHA: $SHA"
+            echo "- Web CI: $CI_RUN"
+            echo "- Pages Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "- 部署步骤: $PUBLISH_OUTCOME"
+            echo "- 线上浏览器验收: $LIVE_OUTCOME"
+            if [[ "$PUBLISH_OUTCOME" == success && "$LIVE_OUTCOME" == success ]]; then
+              echo '- CD: PASS'
+            else
+              echo '- CD: 未通过或未完成；禁止宣称正式交付。'
+              echo '- 恢复：核对当前线上身份与历史成功部署，修复根因后以原工作流重新申请经批准的精确 Web SHA/CI；不自动覆盖生产。'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: 保存成功时的线上浏览器验收证据
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pages-live-mobile-success
+          path: web-source/pages-live-smoke.png
+          if-no-files-found: error
+          retention-days: 7
       - name: 上传部署失败时的线上冒烟证据
         if: failure()
         uses: actions/upload-artifact@v7

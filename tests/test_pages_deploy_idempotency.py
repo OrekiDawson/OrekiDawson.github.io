@@ -49,16 +49,21 @@ class PagesDeployIdempotencyTests(unittest.TestCase):
     def test_success_receipt_reuses_without_deploy(self):
         self.assertIn('already_verified=true', TEXT)
         self.assertIn("needs.gate.outputs.already_verified != 'true'", TEXT)
-        self.assertIn('自动投递不重复部署', TEXT)
+        self.assertIn('同 SHA 的线上成功部署可复用', TEXT)
         self.assertIn('同 SHA 复用已验证回执，未重复部署', TEXT)
         self.assertIn('.version // ""', TEXT)
 
     def test_failure_receipt_permits_only_explicit_controlled_recovery(self):
         self.assertIn('force_redeploy:', TEXT)
         self.assertIn('.cd_status == "FAIL"', TEXT)
-        self.assertIn('线上部署失败；自动投递不得覆盖，须手工 force_redeploy 恢复', TEXT)
-        self.assertIn('"$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true', TEXT)
-        self.assertIn('绑定线上失败部署 run $live_run attempt $live_attempt', TEXT)
+        self.assertIn('线上部署失败，须手工 force_redeploy 恢复', TEXT)
+        recovery = TEXT.index('"$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true')
+        verify = TEXT.index('id: verify')
+        read_live = TEXT.index('if ! live="$(curl')
+        self.assertLess(verify, recovery)
+        self.assertLess(recovery, read_live)
+        self.assertIn("echo 'force_redeploy=true'", TEXT[recovery:read_live])
+        self.assertIn('exit 0', TEXT[recovery:read_live])
 
     def test_lint_and_rerun_evidence_regressions_are_closed(self):
         self.assertNotIn('case failure in', TEXT)

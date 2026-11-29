@@ -145,22 +145,19 @@ jobs:
         run: |
           set -euo pipefail
           echo 'already_verified=false' >> "$GITHUB_OUTPUT"
-          echo 'force_redeploy=false' >> "$GITHUB_OUTPUT"
 
-          allow_controlled_recovery() {
-            [[ "$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true ]] || return 1
+          if [[ "$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true ]]; then
             echo 'force_redeploy=true' >> "$GITHUB_OUTPUT"
-          }
+            echo "::warning::按已验证的 Web 主干提交 $SHA 和 CI $CI_RUN 执行受控恢复"
+            exit 0
+          fi
+          echo 'force_redeploy=false' >> "$GITHUB_OUTPUT"
 
           if ! live="$(curl --fail --silent --show-error --max-time 15 \
             "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID" \
             | jq -ce '
               select(.web_sha | type == "string" and test("^[0-9a-f]{40}$"))
             ')"; then
-            if allow_controlled_recovery; then
-              echo "::warning::线上身份不可读，按已验证的 Web 主干提交 $SHA 和 CI $CI_RUN 执行受控恢复"
-              exit 0
-            fi
             echo '::error::BLOCKED：无法确认当前线上源码 SHA'
             exit 1
           fi
@@ -182,10 +179,6 @@ jobs:
             (.pages_run_attempt | tostring | test("^[1-9][0-9]*$")) and
             (.site_manifest_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
           ' <<< "$live" >/dev/null; then
-            if allow_controlled_recovery; then
-              echo '::warning::线上身份缺少完整部署回执，按已验证候选执行受控恢复'
-              exit 0
-            fi
             echo '::error::BLOCKED：同 SHA 的线上身份缺少可绑定的部署 run/attempt'
             exit 1
           fi
@@ -212,10 +205,6 @@ jobs:
             if length == 1 then .[0].id else empty end
           ' <<< "$artifacts")"
           [[ "$artifact_id" =~ ^[1-9][0-9]*$ ]] || {
-            if allow_controlled_recovery; then
-              echo '::warning::原回执已过期或不可用，按已验证候选执行受控恢复'
-              exit 0
-            fi
             echo '::error::BLOCKED：线上记录的精确 Pages attempt 缺少唯一未过期回执'
             exit 1
           }
@@ -252,16 +241,8 @@ jobs:
               echo '::error::BLOCKED：同 SHA 的线上成功回执未完整通过'
               exit 1
             }
-            if [[ "$EVENT" == repository_dispatch ]]; then
-              echo 'already_verified=true' >> "$GITHUB_OUTPUT"
-              echo '::notice::同 SHA 的线上成功部署可复用；自动投递不重复部署'
-            elif [[ "$FORCE_REDEPLOY" == true ]]; then
-              echo 'force_redeploy=true' >> "$GITHUB_OUTPUT"
-              echo "::warning::受控恢复：线上部署虽然成功，但操作者显式要求重部署 run $live_run attempt $live_attempt"
-            else
-              echo 'already_verified=true' >> "$GITHUB_OUTPUT"
-              echo '::notice::同 SHA 的线上成功部署可复用；恢复须显式 force_redeploy'
-            fi
+            echo 'already_verified=true' >> "$GITHUB_OUTPUT"
+            echo '::notice::同 SHA 的线上成功部署可复用；强制恢复须显式 force_redeploy'
             exit 0
           fi
 
@@ -277,12 +258,7 @@ jobs:
             echo '::error::BLOCKED：线上失败回执未证明同 SHA 的真实 CD 失败'
             exit 1
           }
-          if [[ "$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true ]]; then
-            echo 'force_redeploy=true' >> "$GITHUB_OUTPUT"
-            echo "::warning::受控恢复：绑定线上失败部署 run $live_run attempt $live_attempt"
-            exit 0
-          fi
-          echo '::error::BLOCKED：线上部署失败；自动投递不得覆盖，须手工 force_redeploy 恢复'
+          echo '::error::BLOCKED：线上部署失败，须手工 force_redeploy 恢复'
           exit 1
 
   deploy:

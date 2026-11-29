@@ -19,6 +19,13 @@ class PagesDeployIdempotencyTests(unittest.TestCase):
         self.assertIn('pages-delivery-receipt-$live_attempt', TEXT)
         self.assertNotIn('pages-delivery-receipt-1&per_page=100', TEXT)
         self.assertNotIn('display_title == ("Web release " + $sha)', TEXT)
+        self.assertIn('(.event == "workflow_dispatch" or .event == "repository_dispatch")', TEXT)
+
+    def test_new_sha_can_replace_legacy_online_identity(self):
+        compare_index = TEXT.index('if [[ "$SHA" != "$live_sha" ]]')
+        require_attempt_index = TEXT.index('(.pages_run_attempt | type == "number")')
+        self.assertLess(compare_index, require_attempt_index)
+        self.assertIn('线上身份缺少可绑定的部署 run/attempt', TEXT)
 
     def test_receipt_must_match_live_identity(self):
         self.assertIn('.pages_run_id == $run and .pages_run_attempt == $attempt', TEXT)

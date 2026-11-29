@@ -134,7 +134,8 @@ jobs:
       - name: 校验发布顺序并绑定线上部署回执
         id: release_order
         env:
-          GH_TOKEN: ${{ steps.web_token.outputs.token || github.token }}
+          GH_TOKEN: ${{ github.token }}
+          WEB_READ_TOKEN: ${{ steps.web_token.outputs.token || github.token }}
           SHA: ${{ steps.verify.outputs.sha }}
           CI_RUN: ${{ steps.verify.outputs.ci_run_id }}
           VERSION: ${{ steps.verify.outputs.version }}
@@ -148,25 +149,31 @@ jobs:
           if ! live="$(curl --fail --silent --show-error --max-time 15 \
             "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID" \
             | jq -ce '
-              select((.web_sha | type == "string" and test("^[0-9a-f]{40}$")) and
-                     (.web_ci_run_id | type == "number") and
-                     (.pages_run_id | type == "number") and
-                     (.pages_run_attempt | type == "number") and
-                     (.site_manifest_sha256 | type == "string" and test("^[0-9a-f]{64}$"))) |
-              {web_sha,web_ci_run_id,pages_run_id,pages_run_attempt,site_manifest_sha256}
+              select(.web_sha | type == "string" and test("^[0-9a-f]{40}$"))
             ')"; then
-            echo '::error::BLOCKED：线上身份缺少可绑定的部署 run/attempt，禁止推断历史回执'
+            echo '::error::BLOCKED：无法确认当前线上源码 SHA'
             exit 1
           fi
           live_sha="$(jq -r '.web_sha' <<< "$live")"
           if [[ "$SHA" != "$live_sha" ]]; then
-            status="$(gh api "repos/OrekiDawson/AD-Oreki-Edition-Web/compare/$live_sha...$SHA" --jq '.status')"
+            status="$(GH_TOKEN="$WEB_READ_TOKEN" gh api \
+              "repos/OrekiDawson/AD-Oreki-Edition-Web/compare/$live_sha...$SHA" --jq '.status')"
             if [[ "$EVENT" == repository_dispatch && "$status" != ahead ]]; then
               echo '::error::BLOCKED：自动发布的源码须继承当前线上版本'
               exit 1
             fi
             echo "::notice::线上 SHA $live_sha 将更新为 $SHA"
             exit 0
+          fi
+
+          if ! jq -e '
+            (.web_ci_run_id | type == "number") and
+            (.pages_run_id | type == "number") and
+            (.pages_run_attempt | type == "number") and
+            (.site_manifest_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+          ' <<< "$live" >/dev/null; then
+            echo '::error::BLOCKED：同 SHA 的线上身份缺少可绑定的部署 run/attempt'
+            exit 1
           fi
 
           live_run="$(jq -r '.pages_run_id' <<< "$live")"
@@ -178,7 +185,7 @@ jobs:
           echo "$exact" | jq -e --argjson attempt "$live_attempt" '
             .path == ".github/workflows/deploy-approved-web.yml" and
             .status == "completed" and .run_attempt == $attempt and
-            .event == "workflow_dispatch" and .head_branch == "main"
+            (.event == "workflow_dispatch" or .event == "repository_dispatch") and .head_branch == "main"
           ' >/dev/null || {
             echo '::error::BLOCKED：线上记录不是可绑定的 Pages main 部署 attempt'
             exit 1

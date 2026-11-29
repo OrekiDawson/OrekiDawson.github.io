@@ -140,6 +140,7 @@ jobs:
     timeout-minutes: 25
     outputs:
       artifact_id: ${{ steps.site_artifact.outputs.artifact_id }}
+      artifact_sha256: ${{ steps.artifact_hash.outputs.sha256 }}
       site_sha256: ${{ steps.stage.outputs.sha256 }}
       staging: ${{ steps.stage.outcome }}
       browser_setup: ${{ steps.install_browser.outcome }}
@@ -199,7 +200,12 @@ jobs:
           python3 web-source/scripts/check_pages_staging.py _site
           node --check _site/src/main.js
           node --check _site/src/game.js
-          site_sha="$(cd _site && find . -type f ! -path ./deployment.json -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f 1)"
+          if [[ -n "$(find _site -type l -print -quit)" ]]; then
+            echo '::error::站点制品不能包含符号链接'
+            exit 1
+          fi
+          site_sha="$(cd _site && find . -mindepth 1 -name '.*' -prune -o -type f ! -path ./deployment.json -print0 \
+            | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f 1)"
           jq --arg site_sha "$site_sha" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             '. + {site_manifest_sha256:$site_sha,pages_run_id:$run,pages_run_attempt:$attempt}' \
             _site/deployment.json > deployment.json
@@ -213,6 +219,13 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: _site
+      - name: 记录实际上传归档的 SHA-256
+        id: artifact_hash
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256="$(sha256sum "$RUNNER_TEMP/artifact.tar" | cut -d ' ' -f 1)"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
       - name: 为线上移动端浏览器冒烟测试配置 Node.js
         uses: actions/setup-node@v7
         with:
@@ -380,6 +393,7 @@ jobs:
           EVIDENCE: ${{ needs.deploy.outputs.evidence }}
           SITE_SHA: ${{ needs.deploy.outputs.site_sha256 }}
           ARTIFACT_ID: ${{ needs.deploy.outputs.artifact_id }}
+          ARTIFACT_SHA: ${{ needs.deploy.outputs.artifact_sha256 }}
           PREVIOUS: ${{ needs.deploy.outputs.previous }}
           STARTED_AT: ${{ needs.deploy.outputs.started_at }}
         shell: bash
@@ -436,7 +450,7 @@ jobs:
           jq -n --arg sha "$SHA" --arg ci_run "$CI_RUN" --arg ci_status "$ci_status" \
             --arg cd_status "$cd_status" --arg reason "$reason" --arg run "$GITHUB_RUN_ID" \
             --arg attempt "$GITHUB_RUN_ATTEMPT" --arg run_url "$run_url" --arg history "$history_url" \
-            --arg site_sha "$SITE_SHA" --arg artifact_id "$ARTIFACT_ID" --argjson elapsed "$elapsed" \
+            --arg site_sha "$SITE_SHA" --arg artifact_id "$ARTIFACT_ID" --arg artifact_sha "$ARTIFACT_SHA" --argjson elapsed "$elapsed" \
             --argjson previous "${PREVIOUS:-null}" --arg publish "$PUBLISH" --arg identity "$LIVE_IDENTITY" \
             --arg smoke "$LIVE_SMOKE" --arg evidence "$EVIDENCE" '
             def nullable: if . == "" then null else . end;
@@ -444,7 +458,8 @@ jobs:
              version:($sha|nullable),web_sha:($sha|nullable),web_ci_run_id:($ci_run|nullable),ci_status:$ci_status,
              cd_status:$cd_status,failure_reason:($reason|nullable),pages_run_id:$run,pages_run_attempt:$attempt,
              run_url:$run_url,deploy_elapsed_seconds:$elapsed,site_manifest_sha256:($site_sha|nullable),
-             pages_artifact_id:($artifact_id|nullable),steps:{publish:($publish|nullable),identity:($identity|nullable),
+             pages_artifact_id:($artifact_id|nullable),pages_artifact_tar_sha256:($artifact_sha|nullable),
+             steps:{publish:($publish|nullable),identity:($identity|nullable),
              browser:($smoke|nullable),evidence:($evidence|nullable)},
              recovery:{observed_previous:$previous,deployment_history_url:$history}}
           ' > pages-delivery-receipt.json

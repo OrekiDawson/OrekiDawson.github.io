@@ -148,7 +148,7 @@ jobs:
 
           if [[ "$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true ]]; then
             echo 'force_redeploy=true' >> "$GITHUB_OUTPUT"
-            echo "::warning::按已验证的 Web 主干提交 $SHA 和 CI $CI_RUN 执行受控恢复"
+            echo "::warning::受控恢复目标 Web SHA $SHA 已通过主干归属及 CI $CI_RUN 核验"
             exit 0
           fi
           echo 'force_redeploy=false' >> "$GITHUB_OUTPUT"
@@ -165,8 +165,8 @@ jobs:
           if [[ "$SHA" != "$live_sha" ]]; then
             status="$(GH_TOKEN="$WEB_READ_TOKEN" gh api \
               "repos/OrekiDawson/AD-Oreki-Edition-Web/compare/$live_sha...$SHA" --jq '.status')"
-            if [[ "$EVENT" == repository_dispatch && "$status" != ahead ]]; then
-              echo '::error::BLOCKED：自动发布的源码须继承当前线上版本'
+            if [[ "$status" != ahead ]]; then
+              echo '::error::BLOCKED：普通发布的源码须继承当前线上版本，回滚须显式启用 force_redeploy'
               exit 1
             fi
             echo "::notice::线上 SHA $live_sha 将更新为 $SHA"
@@ -376,12 +376,25 @@ jobs:
           npx playwright install --with-deps chromium
       - name: 记录当前线上版本的恢复入口
         id: previous
+        env:
+          SHA: ${{ needs.gate.outputs.source_sha }}
+          FORCE_REDEPLOY: ${{ needs.gate.outputs.force_redeploy }}
         shell: bash
         run: |
           set -euo pipefail
-          if previous="$(curl --fail --silent --show-error --max-time 15 https://oreki.net/deployment.json \
-            | jq -ce 'select((.web_sha | type == "string" and test("^[a-f0-9]{40}$")) and (.web_ci_run_id | type == "number")) | {web_sha,web_ci_run_id}')"; then
+          if previous="$(curl --fail --silent --show-error --max-time 15 \
+            "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT" \
+            | jq -ce '
+              select(.web_sha | type == "string" and test("^[a-f0-9]{40}$")) |
+              {web_sha,web_ci_run_id,pages_run_id,pages_run_attempt,site_manifest_sha256,
+               mod_version:(.mod_version | if type == "string" and test("^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$") then . else null end)}
+            ')"; then
             echo "identity=$previous" >> "$GITHUB_OUTPUT"
+            previous_sha="$(jq -r '.web_sha' <<< "$previous")"
+            if [[ "$FORCE_REDEPLOY" == true && "$previous_sha" != "$SHA" ]]; then
+              previous_version="$(jq -r '.mod_version // "unknown"' <<< "$previous")"
+              echo "::warning::受控恢复将替换线上 Web SHA $previous_sha（$previous_version），目标为 $SHA"
+            fi
           else
             echo '::warning::当前线上版本身份无法读取，请使用 Pages 部署历史核对恢复入口'
           fi

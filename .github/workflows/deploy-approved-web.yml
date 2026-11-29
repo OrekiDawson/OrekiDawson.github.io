@@ -14,6 +14,19 @@ run-name: Web release ${{ github.event.client_payload.request_id || github.run_i
         description: Successful Web CI push run for that exact SHA
         type: string
         required: true
+      force_redeploy:
+        description: Only for controlled recovery after a failed or stale live deployment
+        type: boolean
+        required: false
+        default: false
+      recovery_pages_run_id:
+        description: Existing Pages deployment run ID being recovered
+        type: string
+        required: false
+      recovery_pages_run_attempt:
+        description: Existing Pages deployment run attempt being recovered
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -27,6 +40,9 @@ jobs:
   gate:
     name: 验证已批准的 Web CI
     if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -37,6 +53,8 @@ jobs:
       credentials: ${{ steps.credentials.outcome }}
       app_token: ${{ steps.web_token.outcome }}
       release_order: ${{ steps.release_order.outcome }}
+      already_verified: ${{ steps.release_order.outputs.already_verified }}
+      force_redeploy: ${{ steps.release_order.outputs.force_redeploy }}
     steps:
       - name: 校验自动发布事件的发件 App
         id: authorize
@@ -121,31 +139,143 @@ jobs:
           ' >/dev/null || { echo "::error::Mobile Chromium not PASS"; exit 1; }
           printf '%s\n' "sha=$SHA" "ci_run_id=$CI_RUN" "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "::notice::PASS：已批准 Web SHA $SHA / Web CI $CI_RUN 通过部署门禁"
-      - name: 避免延迟到达的自动发布覆盖较新版本
+      - name: 校验发布顺序并复用同 SHA 成功回执
         id: release_order
-        if: github.event_name == 'repository_dispatch'
         env:
           GH_TOKEN: ${{ steps.web_token.outputs.token || github.token }}
           SHA: ${{ steps.verify.outputs.sha }}
+          CI_RUN: ${{ steps.verify.outputs.ci_run_id }}
+          EVENT: ${{ github.event_name }}
+          FORCE_REDEPLOY: ${{ inputs.force_redeploy }}
+          RECOVERY_RUN_ID: ${{ inputs.recovery_pages_run_id }}
+          RECOVERY_RUN_ATTEMPT: ${{ inputs.recovery_pages_run_attempt }}
         shell: bash
         run: |
           set -euo pipefail
-          if ! live_sha="$(curl --fail --silent --show-error --max-time 15 \
+          echo 'already_verified=false' >> "$GITHUB_OUTPUT"
+          echo 'force_redeploy=false' >> "$GITHUB_OUTPUT"
+          if ! live="$(curl --fail --silent --show-error --max-time 15 \
             "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID" \
-            | jq -er '.web_sha | strings | select(test("^[0-9a-f]{40}$"))')"; then
+            | jq -ce 'select((.web_sha | type == "string" and test("^[0-9a-f]{40}$"))) | {web_sha}')"; then
             echo '::error::BLOCKED：无法确认线上源码身份，请检查部署历史'
             exit 1
           fi
-          if [[ "$SHA" == "$live_sha" ]]; then exit 0; fi
-          status="$(gh api "repos/OrekiDawson/AD-Oreki-Edition-Web/compare/$live_sha...$SHA" --jq '.status')"
-          if [[ "$status" != ahead ]]; then
-            echo '::error::BLOCKED：自动发布的源码须继承当前线上版本'
+          live_sha="$(jq -r '.web_sha' <<< "$live")"
+          if [[ "$SHA" != "$live_sha" ]]; then
+            status="$(gh api "repos/OrekiDawson/AD-Oreki-Edition-Web/compare/$live_sha...$SHA" --jq '.status')"
+            if [[ "$EVENT" == repository_dispatch && "$status" != ahead ]]; then
+              echo '::error::BLOCKED：自动发布的源码须继承当前线上版本'
+              exit 1
+            fi
+            echo "::notice::线上 SHA $live_sha 将更新为 $SHA"
+            exit 0
+          fi
+
+          # Same SHA is a no-op unless an operator explicitly requests recovery.
+          if [[ "$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true ]]; then
+            [[ "$RECOVERY_RUN_ID" =~ ^[1-9][0-9]*$ &&
+               "$RECOVERY_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || {
+              echo '::error::BLOCKED：强制重部署须填写原 Pages run ID 与 attempt'
+              exit 1
+            }
+            recovered="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RECOVERY_RUN_ID")"
+            echo "$recovered" | jq -e --argjson attempt "$RECOVERY_RUN_ATTEMPT" '
+              .path == ".github/workflows/deploy-approved-web.yml" and
+              .status == "completed" and .conclusion == "failure" and
+              .run_attempt == $attempt and .event == "workflow_dispatch" and
+              .head_branch == "main"
+            ' >/dev/null || {
+              echo '::error::BLOCKED：恢复来源不是可追溯的失败 Pages 发布'
+              exit 1
+            }
+            artifact_name="pages-delivery-receipt-$RECOVERY_RUN_ATTEMPT"
+            artifacts="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RECOVERY_RUN_ID/artifacts?per_page=100")"
+            artifact_id="$(echo "$artifacts" | jq -r --arg name "$artifact_name" '
+              [.artifacts[] | select(.name == $name and .expired == false)] | length == 1
+            ' | grep -qx true && echo "$artifacts" | jq -r --arg name "$artifact_name" '
+              .artifacts[] | select(.name == $name and .expired == false) | .id
+            ')" || true
+            [[ "$artifact_id" =~ ^[1-9][0-9]*$ ]] || {
+              echo '::error::BLOCKED：恢复来源缺少唯一未过期交付回执'
+              exit 1
+            }
+            receipt_dir="$RUNNER_TEMP/recovery-receipt"
+            mkdir -p "$receipt_dir"
+            gh api --header 'Accept: application/vnd.github+json' \
+              "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" > "$receipt_dir/receipt.zip"
+            unzip -q "$receipt_dir/receipt.zip" -d "$receipt_dir/content"
+            receipt="$(find "$receipt_dir/content" -type f -name 'pages-delivery-receipt.json' -print -quit)"
+            [[ -n "$receipt" ]] || {
+              echo '::error::BLOCKED：恢复来源回执归档缺少 JSON'
+              exit 1
+            }
+            jq -e --arg sha "$SHA" '
+              .web_sha == $sha and .cd_status == "PASS"
+            ' "$receipt" >/dev/null || {
+              echo '::error::BLOCKED：恢复来源不是同 SHA 的成功 Pages 发布'
+              exit 1
+            }
+            echo 'force_redeploy=true' >> "$GITHUB_OUTPUT"
+            echo "::warning::受控恢复：对同 SHA 强制重部署，来源 run $RECOVERY_RUN_ID attempt $RECOVERY_RUN_ATTEMPT"
+            exit 0
+          fi
+
+          # Search recent, unexpired receipts. Download and validate the payload;
+          # artifact names alone are not proof of a successful deployment.
+          artifacts="$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100")"
+          candidates="$(jq -r '
+            [.[][] | .artifacts[] |
+              select(.expired == false and (.name | startswith("pages-delivery-receipt-")) and
+                     .workflow_run.id != null) |
+              {artifact_id:.id, run_id:.workflow_run.id}]
+            | unique_by(.run_id) | sort_by(.run_id) | reverse | .[]
+            | [.artifact_id,.run_id] | @tsv
+          ' <<< "$artifacts")"
+          verified_run=''
+          while IFS=$'\t' read -r artifact_id candidate_run; do
+            [[ -n "$artifact_id" ]] || continue
+            candidate="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$candidate_run")"
+            # The run name carries the source SHA; checking it before downloading
+            # avoids extracting unrelated artifacts.
+            echo "$candidate" | jq -e --arg sha "$SHA" '
+              .path == ".github/workflows/deploy-approved-web.yml" and
+              .event == "workflow_dispatch" and .status == "completed" and
+              .conclusion == "success" and .head_branch == "main" and
+              .display_title == ("Web release " + $sha)
+            ' >/dev/null || continue
+            receipt_dir="$RUNNER_TEMP/receipt-$artifact_id"
+            mkdir -p "$receipt_dir"
+            gh api --header 'Accept: application/vnd.github+json' \
+              "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" > "$receipt_dir/receipt.zip" || continue
+            unzip -q "$receipt_dir/receipt.zip" -d "$receipt_dir/content" || continue
+            receipt="$(find "$receipt_dir/content" -type f -name 'pages-delivery-receipt.json' -print -quit)"
+            [[ -n "$receipt" ]] || continue
+            if jq -e --arg sha "$SHA" --argjson ci "$CI_RUN" '
+              .web_sha == $sha and .web_ci_run_id == $ci and .ci_status == "PASS" and
+              .cd_status == "PASS" and .steps.publish == "success" and
+              .steps.identity == "success" and .steps.browser == "success" and
+              .steps.evidence == "success"
+            ' "$receipt" >/dev/null; then
+              verified_run="$candidate_run"
+              break
+            fi
+          done <<< "$candidates"
+          if [[ -z "$verified_run" ]]; then
+            echo '::error::BLOCKED：同 SHA 缺少可验证的成功 Pages 交付回执'
             exit 1
+          fi
+          echo 'already_verified=true' >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT" == repository_dispatch ]]; then
+            echo '::notice::同 SHA 已有可验证成功回执；自动投递不重复部署'
+          else
+            echo '::notice::同 SHA 已有可验证成功回执；手工发布不重复部署。恢复请显式填写 force_redeploy 与来源 run/attempt'
           fi
 
   deploy:
     name: 准备、验证并部署不可变 Pages Artifact
     needs: gate
+    if: needs.gate.outputs.already_verified != 'true' || needs.gate.outputs.force_redeploy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
@@ -399,6 +529,8 @@ jobs:
           CREDENTIALS: ${{ needs.gate.outputs.credentials }}
           APP_TOKEN: ${{ needs.gate.outputs.app_token }}
           RELEASE_ORDER: ${{ needs.gate.outputs.release_order }}
+          ALREADY_VERIFIED: ${{ needs.gate.outputs.already_verified }}
+          FORCE_REDEPLOY: ${{ needs.gate.outputs.force_redeploy }}
           DEPLOY: ${{ needs.deploy.result }}
           STAGING: ${{ needs.deploy.outputs.staging }}
           BROWSER_SETUP: ${{ needs.deploy.outputs.browser_setup }}
@@ -424,6 +556,12 @@ jobs:
             if [[ "$DEPLOY" == success && "$PUBLISH" == success && "$LIVE_IDENTITY" == success && "$LIVE_SMOKE" == success && "$EVIDENCE" == success ]]; then
               cd_status=PASS
               reason=''
+            elif [[ "$ALREADY_VERIFIED" == true && "$DEPLOY" == skipped && "$FORCE_REDEPLOY" != true ]]; then
+              cd_status=PASS
+              reason='同 SHA 复用已验证回执，未重复部署'
+            elif [[ "$FORCE_REDEPLOY" == true && "$DEPLOY" == skipped ]]; then
+              cd_status=BLOCKED
+              reason='受控恢复部署未执行'
             elif [[ "$DEPLOY" == failure ]]; then
               cd_status=FAIL
               case failure in
@@ -470,7 +608,8 @@ jobs:
             --arg attempt "$GITHUB_RUN_ATTEMPT" --arg run_url "$run_url" --arg history "$history_url" \
             --arg site_sha "$SITE_SHA" --arg artifact_id "$ARTIFACT_ID" --arg artifact_sha "$ARTIFACT_SHA" --argjson elapsed "$elapsed" \
             --argjson previous "${PREVIOUS:-null}" --arg publish "$PUBLISH" --arg identity "$LIVE_IDENTITY" \
-            --arg smoke "$LIVE_SMOKE" --arg evidence "$EVIDENCE" '
+            --arg smoke "$LIVE_SMOKE" --arg evidence "$EVIDENCE" \
+            --arg already_verified "$ALREADY_VERIFIED" --arg force_redeploy "$FORCE_REDEPLOY" '
             def nullable: if . == "" then null else . end;
             {schema_version:1,channel:"GitHub Pages",url:"https://oreki.net",
              version:($version|nullable),request_id:($request|nullable),web_sha:($sha|nullable),web_ci_run_id:($ci_run|nullable),ci_status:$ci_status,
@@ -479,6 +618,8 @@ jobs:
              pages_artifact_id:($artifact_id|nullable),pages_artifact_tar_sha256:($artifact_sha|nullable),
              steps:{publish:($publish|nullable),identity:($identity|nullable),
              browser:($smoke|nullable),evidence:($evidence|nullable)},
+             idempotency:{reused_verified_receipt:($already_verified == "true"),
+             force_redeploy:($force_redeploy == "true")},
              recovery:{observed_previous:$previous,deployment_history_url:$history}}
           ' > pages-delivery-receipt.json
           {

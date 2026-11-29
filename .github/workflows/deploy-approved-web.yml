@@ -223,31 +223,8 @@ jobs:
             await browser.close();
           }
           JS
-      - name: 记录实际 CD 结果与恢复入口
-        if: always()
-        env:
-          SHA: ${{ needs.gate.outputs.source_sha }}
-          CI_RUN: ${{ needs.gate.outputs.ci_run_id }}
-          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
-          LIVE_OUTCOME: ${{ steps.live_smoke.outcome }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          {
-            echo '### Pages CD 交付回执'
-            echo "- Web SHA: $SHA"
-            echo "- Web CI: $CI_RUN"
-            echo "- Pages Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            echo "- 部署步骤: $PUBLISH_OUTCOME"
-            echo "- 线上浏览器验收: $LIVE_OUTCOME"
-            if [[ "$PUBLISH_OUTCOME" == success && "$LIVE_OUTCOME" == success ]]; then
-              echo '- CD: PASS'
-            else
-              echo '- CD: 未通过或未完成；禁止宣称正式交付。'
-              echo '- 恢复：核对当前线上身份与历史成功部署，修复根因后以原工作流重新申请经批准的精确 Web SHA/CI；不自动覆盖生产。'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
       - name: 保存成功时的线上浏览器验收证据
+        id: success_evidence
         if: success()
         uses: actions/upload-artifact@v7
         with:
@@ -266,3 +243,29 @@ jobs:
             web-source/pages-live-smoke-trace.zip
           if-no-files-found: ignore
           retention-days: 7
+      - name: 记录实际 CD 结果与恢复入口
+        if: always()
+        env:
+          SHA: ${{ needs.gate.outputs.source_sha }}
+          CI_RUN: ${{ needs.gate.outputs.ci_run_id }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          EVIDENCE_OUTCOME: ${{ steps.success_evidence.outcome }}
+          LIVE_OUTCOME: ${{ steps.live_smoke.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo '### Pages CD 交付回执'
+            echo "- Web SHA: $SHA"
+            echo "- Web CI: $CI_RUN"
+            echo "- Pages Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "- 部署步骤: $PUBLISH_OUTCOME"
+            echo "- 线上浏览器验收: $LIVE_OUTCOME"
+            echo "- 成功截图归档: $EVIDENCE_OUTCOME"
+            if [[ "$PUBLISH_OUTCOME" == success && "$LIVE_OUTCOME" == success && "$EVIDENCE_OUTCOME" == success ]]; then
+              echo '- CD: PASS'
+            else
+              echo '- CD: 未通过或未完成；禁止宣称正式交付。'
+              echo '- 恢复：核对当前线上身份与历史成功部署，修复根因后以原工作流重新申请经批准的精确 Web SHA/CI；不自动覆盖生产。'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

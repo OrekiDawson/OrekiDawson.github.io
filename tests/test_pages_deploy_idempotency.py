@@ -11,41 +11,45 @@ TEXT = WORKFLOW.read_text(encoding="utf-8")
 
 
 class PagesDeployIdempotencyTests(unittest.TestCase):
-    def test_same_sha_requires_downloaded_pass_receipt(self):
-        self.assertIn('actions/artifacts?per_page=100', TEXT)
+    def test_live_identity_binds_exact_pages_attempt(self):
+        for field in ("pages_run_id", "pages_run_attempt", "site_manifest_sha256"):
+            self.assertIn(field, TEXT)
+        self.assertIn('/attempts/$live_attempt', TEXT)
+        self.assertIn('actions/runs/$live_run/artifacts?per_page=100', TEXT)
+        self.assertIn('pages-delivery-receipt-$live_attempt', TEXT)
+        self.assertNotIn('pages-delivery-receipt-1&per_page=100', TEXT)
+        self.assertNotIn('display_title == ("Web release " + $sha)', TEXT)
+
+    def test_receipt_must_match_live_identity(self):
+        self.assertIn('.pages_run_id == $run and .pages_run_attempt == $attempt', TEXT)
+        self.assertIn('.site_manifest_sha256 == $site', TEXT)
         self.assertIn('.web_sha == $sha and .web_ci_run_id == $ci', TEXT)
-        self.assertIn('.cd_status == "PASS"', TEXT)
-        self.assertIn('.steps.publish == "success"', TEXT)
-        self.assertIn('.steps.identity == "success"', TEXT)
-        self.assertIn('.steps.browser == "success"', TEXT)
-        self.assertIn('.steps.evidence == "success"', TEXT)
+        self.assertIn('线上 deployment.json 与精确 Pages 回执不一致', TEXT)
 
-    def test_deploy_is_skipped_for_verified_same_sha(self):
-        self.assertIn("already_verified: ${{ steps.release_order.outputs.already_verified }}", TEXT)
-        self.assertIn("force_redeploy: ${{ steps.release_order.outputs.force_redeploy }}", TEXT)
+    def test_success_receipt_reuses_without_deploy(self):
+        self.assertIn('already_verified=true', TEXT)
         self.assertIn("needs.gate.outputs.already_verified != 'true'", TEXT)
-        self.assertIn("needs.gate.outputs.force_redeploy == 'true'", TEXT)
-        self.assertIn('同 SHA 复用已验证回执，未重复部署', TEXT)
-
-    def test_automatic_same_sha_without_receipt_fails_closed(self):
-        self.assertIn('同 SHA 缺少可验证的成功 Pages 交付回执', TEXT)
-        self.assertIn("echo '::error::BLOCKED", TEXT)
         self.assertIn('自动投递不重复部署', TEXT)
+        self.assertIn('同 SHA 复用已验证回执，未重复部署', TEXT)
+        self.assertIn('.version // ""', TEXT)
 
-    def test_controlled_recovery_requires_traceable_failed_run(self):
+    def test_failure_receipt_permits_only_explicit_controlled_recovery(self):
         self.assertIn('force_redeploy:', TEXT)
-        self.assertIn('recovery_pages_run_id:', TEXT)
-        self.assertIn('recovery_pages_run_attempt:', TEXT)
-        self.assertIn('强制重部署须填写原 Pages run ID 与 attempt', TEXT)
-        self.assertIn('.conclusion == "failure"', TEXT)
-        self.assertIn('恢复来源不是同 SHA 的成功 Pages 发布', TEXT)
+        self.assertIn('.cd_status == "FAIL"', TEXT)
+        self.assertIn('线上部署失败；自动投递不得覆盖，须手工 force_redeploy 恢复', TEXT)
+        self.assertIn('"$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true', TEXT)
+        self.assertIn('绑定线上失败部署 run $live_run attempt $live_attempt', TEXT)
 
     def test_receipt_records_idempotency_and_recovery(self):
         self.assertIn('idempotency:{reused_verified_receipt:', TEXT)
         self.assertIn('force_redeploy:($force_redeploy == "true")', TEXT)
+        self.assertIn('pages_run_id:($pages_run|tonumber)', TEXT)
+        self.assertIn('pages_run_attempt:($pages_attempt|tonumber)', TEXT)
 
-    def test_workflow_never_has_unconditional_same_sha_exit(self):
+    def test_old_unbound_behavior_is_gone(self):
         self.assertNotIn('if [[ "$SHA" == "$live_sha" ]]; then exit 0; fi', TEXT)
+        self.assertNotIn('recovery_pages_run_id:', TEXT)
+        self.assertNotIn('recovery_pages_run_attempt:', TEXT)
 
 
 if __name__ == "__main__":

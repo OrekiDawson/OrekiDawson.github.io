@@ -146,11 +146,25 @@ jobs:
           set -euo pipefail
           echo 'already_verified=false' >> "$GITHUB_OUTPUT"
           echo 'force_redeploy=false' >> "$GITHUB_OUTPUT"
+
+          require_current_main_for_recovery() {
+            [[ "$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true ]] || return 1
+            local current_main
+            current_main="$(GH_TOKEN="$WEB_READ_TOKEN" gh api \
+              'repos/OrekiDawson/AD-Oreki-Edition-Web/branches/main' --jq .commit.sha)" || return 1
+            [[ "$SHA" == "$current_main" ]] || return 1
+            echo 'force_redeploy=true' >> "$GITHUB_OUTPUT"
+          }
+
           if ! live="$(curl --fail --silent --show-error --max-time 15 \
             "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID" \
             | jq -ce '
               select(.web_sha | type == "string" and test("^[0-9a-f]{40}$"))
             ')"; then
+            if require_current_main_for_recovery; then
+              echo '::warning::线上身份不可读，受控恢复仅重部署已验证的当前 Web main'
+              exit 0
+            fi
             echo '::error::BLOCKED：无法确认当前线上源码 SHA'
             exit 1
           fi
@@ -168,10 +182,14 @@ jobs:
 
           if ! jq -e '
             (.web_ci_run_id | type == "number") and
-            (.pages_run_id | type == "number") and
-            (.pages_run_attempt | type == "number") and
+            (.pages_run_id | tostring | test("^[1-9][0-9]*$")) and
+            (.pages_run_attempt | tostring | test("^[1-9][0-9]*$")) and
             (.site_manifest_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
           ' <<< "$live" >/dev/null; then
+            if require_current_main_for_recovery; then
+              echo '::warning::线上身份缺少完整部署回执，受控恢复仅重部署已验证的当前 Web main'
+              exit 0
+            fi
             echo '::error::BLOCKED：同 SHA 的线上身份缺少可绑定的部署 run/attempt'
             exit 1
           fi
@@ -198,6 +216,10 @@ jobs:
             if length == 1 then .[0].id else empty end
           ' <<< "$artifacts")"
           [[ "$artifact_id" =~ ^[1-9][0-9]*$ ]] || {
+            if require_current_main_for_recovery; then
+              echo '::warning::原回执已过期或不可用，受控恢复仅重部署已验证的当前 Web main'
+              exit 0
+            fi
             echo '::error::BLOCKED：线上记录的精确 Pages attempt 缺少唯一未过期回执'
             exit 1
           }
@@ -213,11 +235,11 @@ jobs:
           }
           live_ci="$(jq -r '.web_ci_run_id' <<< "$live")"
           live_site="$(jq -r '.site_manifest_sha256' <<< "$live")"
-          jq -e --arg sha "$live_sha" --argjson ci "$live_ci" \
-            --argjson run "$live_run" --argjson attempt "$live_attempt" \
+          jq -e --arg sha "$live_sha" --arg ci "$live_ci" \
+            --arg run "$live_run" --arg attempt "$live_attempt" \
             --arg site "$live_site" '
-            .web_sha == $sha and .web_ci_run_id == $ci and
-            .pages_run_id == $run and .pages_run_attempt == $attempt and
+            .web_sha == $sha and (.web_ci_run_id | tostring) == $ci and
+            (.pages_run_id | tostring) == $run and (.pages_run_attempt | tostring) == $attempt and
             .site_manifest_sha256 == $site
           ' "$receipt" >/dev/null || {
             echo '::error::BLOCKED：线上 deployment.json 与精确 Pages 回执不一致'
@@ -225,11 +247,11 @@ jobs:
           }
           conclusion="$(jq -r '.conclusion' <<< "$exact")"
           if [[ "$conclusion" == success ]]; then
-            jq -e --arg version "$VERSION" '
+            jq -e --arg version "$VERSION" --arg event "$EVENT" '
               .ci_status == "PASS" and .cd_status == "PASS" and
               .steps.publish == "success" and .steps.identity == "success" and
               .steps.browser == "success" and .steps.evidence == "success" and
-              ((.version // "") == $version)
+              ($event == "workflow_dispatch" or (.version // "") == $version)
             ' "$receipt" >/dev/null || {
               echo '::error::BLOCKED：同 SHA 的线上成功回执未完整通过'
               exit 1
@@ -251,9 +273,9 @@ jobs:
             echo '::error::BLOCKED：线上精确 Pages attempt 不是成功或失败终态'
             exit 1
           fi
-          jq -e --arg version "$VERSION" '
+          jq -e --arg version "$VERSION" --arg event "$EVENT" '
             .ci_status == "PASS" and .cd_status == "FAIL" and
-            ((.version // "") == $version) and
+            ($event == "workflow_dispatch" or (.version // "") == $version) and
             ((.failure_reason // "") | length > 0)
           ' "$receipt" >/dev/null || {
             echo '::error::BLOCKED：线上失败回执未证明同 SHA 的真实 CD 失败'
@@ -344,8 +366,7 @@ jobs:
           fi
           site_sha="$(cd _site && find . -mindepth 1 -name '.*' -prune -o -type f ! -path ./deployment.json -print0 \
             | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f 1)"
-          jq --arg site_sha "$site_sha" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
-            '. + {site_manifest_sha256:$site_sha,pages_run_id:$run,pages_run_attempt:$attempt}' \
+          jq --arg site_sha "$site_sha" '.site_manifest_sha256 = $site_sha' \
             _site/deployment.json > deployment.json
           mv deployment.json _site/deployment.json
           echo "sha256=$site_sha" >> "$GITHUB_OUTPUT"
@@ -411,7 +432,7 @@ jobs:
             if curl --fail --silent --show-error --max-time 15 \
               "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT" \
               | jq -e --arg sha "$SHA" --argjson ci "$CI_RUN" --arg site "$SITE_SHA" \
-                --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" --arg version "$VERSION" \
+                --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" --arg version "$VERSION" \
                 '.web_sha == $sha and .web_ci_run_id == $ci and .site_manifest_sha256 == $site
                  and .pages_run_id == $run and .pages_run_attempt == $attempt and (.mod_version // "") == $version' >/dev/null \
               && actual_main="$(curl --fail --silent --show-error --max-time 15 \

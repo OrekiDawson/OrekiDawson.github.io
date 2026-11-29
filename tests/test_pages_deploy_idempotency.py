@@ -2,6 +2,8 @@
 """Static regression contract for Pages CD idempotency and controlled recovery."""
 from __future__ import annotations
 
+import json
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -23,14 +25,25 @@ class PagesDeployIdempotencyTests(unittest.TestCase):
 
     def test_new_sha_can_replace_legacy_online_identity(self):
         compare_index = TEXT.index('if [[ "$SHA" != "$live_sha" ]]')
-        require_attempt_index = TEXT.index('(.pages_run_attempt | type == "number")')
+        require_attempt_index = TEXT.index('(.pages_run_attempt | tostring | test(')
         self.assertLess(compare_index, require_attempt_index)
         self.assertIn('线上身份缺少可绑定的部署 run/attempt', TEXT)
 
     def test_receipt_must_match_live_identity(self):
-        self.assertIn('.pages_run_id == $run and .pages_run_attempt == $attempt', TEXT)
-        self.assertIn('.site_manifest_sha256 == $site', TEXT)
-        self.assertIn('.web_sha == $sha and .web_ci_run_id == $ci', TEXT)
+        receipt_filter = TEXT.split('--arg site "$live_site" \'\n', 1)[1].split("\n          '", 1)[0]
+        arguments = ["--arg", "sha", "source", "--arg", "ci", "12",
+                     "--arg", "run", "34", "--arg", "attempt", "2",
+                     "--arg", "site", "manifest"]
+        receipt = {"web_sha": "source", "web_ci_run_id": "12", "pages_run_id": "34",
+                   "pages_run_attempt": "2", "site_manifest_sha256": "manifest"}
+        for attempt, expected in [("2", 0), (2, 0), ("3", 1)]:
+            with self.subTest(attempt=attempt):
+                result = subprocess.run(
+                    ["jq", "-e", *arguments, receipt_filter],
+                    input=json.dumps({**receipt, "pages_run_attempt": attempt}),
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
         self.assertIn('线上 deployment.json 与精确 Pages 回执不一致', TEXT)
 
     def test_success_receipt_reuses_without_deploy(self):

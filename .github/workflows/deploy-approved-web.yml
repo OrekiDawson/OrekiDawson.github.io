@@ -1,6 +1,8 @@
 name: Pages 正式部署与线上验证
 
 'on':
+  repository_dispatch:
+    types: [approved-web-deployment]
   workflow_dispatch:
     inputs:
       approved_sha:
@@ -29,9 +31,27 @@ jobs:
     outputs:
       source_sha: ${{ steps.verify.outputs.sha }}
       ci_run_id: ${{ steps.verify.outputs.ci_run_id }}
+      trigger: ${{ steps.authorize.outcome }}
       credentials: ${{ steps.credentials.outcome }}
       app_token: ${{ steps.web_token.outcome }}
+      release_order: ${{ steps.release_order.outcome }}
     steps:
+      - name: 校验自动发布事件的发件 App
+        id: authorize
+        env:
+          EVENT: ${{ github.event_name }}
+          SENDER_ID: ${{ github.event.sender.id }}
+          SENDER_TYPE: ${{ github.event.sender.type }}
+          RELEASE_BOT_ID: ${{ vars.PAGES_RELEASE_DISPATCH_APP_BOT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" == workflow_dispatch ]]; then exit 0; fi
+          if [[ "$EVENT" == repository_dispatch && "$SENDER_TYPE" == Bot && "$RELEASE_BOT_ID" =~ ^[0-9]+$ && "$SENDER_ID" == "$RELEASE_BOT_ID" ]]; then
+            exit 0
+          fi
+          echo '::error::BLOCKED：自动发布事件未由已授权的 GitHub App 发送'
+          exit 1
       - name: 检查跨仓读取凭据配置
         id: credentials
         env:
@@ -63,8 +83,8 @@ jobs:
         id: verify
         env:
           GH_TOKEN: ${{ steps.web_token.outputs.token || github.token }}
-          SHA: ${{ inputs.approved_sha }}
-          CI_RUN: ${{ inputs.web_ci_run_id }}
+          SHA: ${{ inputs.approved_sha || github.event.client_payload.approved_sha }}
+          CI_RUN: ${{ inputs.web_ci_run_id || github.event.client_payload.web_ci_run_id }}
           SOURCE: OrekiDawson/AD-Oreki-Edition-Web
         shell: bash
         run: |
@@ -91,6 +111,27 @@ jobs:
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "ci_run_id=$CI_RUN" >> "$GITHUB_OUTPUT"
           echo "::notice::PASS：已批准 Web SHA $SHA / Web CI $CI_RUN 通过部署门禁"
+      - name: 避免延迟到达的自动发布覆盖较新版本
+        id: release_order
+        if: github.event_name == 'repository_dispatch'
+        env:
+          GH_TOKEN: ${{ steps.web_token.outputs.token || github.token }}
+          SHA: ${{ steps.verify.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! live_sha="$(curl --fail --silent --show-error --max-time 15 \
+            "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID" \
+            | jq -er '.web_sha | strings | select(test("^[0-9a-f]{40}$"))')"; then
+            echo '::error::BLOCKED：无法确认线上源码身份，请检查部署历史'
+            exit 1
+          fi
+          if [[ "$SHA" == "$live_sha" ]]; then exit 0; fi
+          status="$(gh api "repos/OrekiDawson/AD-Oreki-Edition-Web/compare/$live_sha...$SHA" --jq '.status')"
+          if [[ "$status" != ahead ]]; then
+            echo '::error::BLOCKED：自动发布的源码须继承当前线上版本'
+            exit 1
+          fi
 
   deploy:
     name: 准备、验证并部署不可变 Pages Artifact
@@ -323,11 +364,13 @@ jobs:
     steps:
       - name: 记录实际 CD 结果与恢复入口
         env:
-          SHA: ${{ needs.gate.outputs.source_sha || inputs.approved_sha }}
-          CI_RUN: ${{ needs.gate.outputs.ci_run_id || inputs.web_ci_run_id }}
+          SHA: ${{ needs.gate.outputs.source_sha || inputs.approved_sha || github.event.client_payload.approved_sha }}
+          CI_RUN: ${{ needs.gate.outputs.ci_run_id || inputs.web_ci_run_id || github.event.client_payload.web_ci_run_id }}
           GATE: ${{ needs.gate.result }}
+          TRIGGER: ${{ needs.gate.outputs.trigger }}
           CREDENTIALS: ${{ needs.gate.outputs.credentials }}
           APP_TOKEN: ${{ needs.gate.outputs.app_token }}
+          RELEASE_ORDER: ${{ needs.gate.outputs.release_order }}
           DEPLOY: ${{ needs.deploy.result }}
           STAGING: ${{ needs.deploy.outputs.staging }}
           BROWSER_SETUP: ${{ needs.deploy.outputs.browser_setup }}
@@ -367,9 +410,16 @@ jobs:
               cd_status=BLOCKED
               reason='部署任务被环境或调度门禁阻止'
             fi
+          elif [[ "$TRIGGER" == failure ]]; then
+            cd_status=BLOCKED
+            reason='自动发布事件未由已授权的 GitHub App 发送'
           elif [[ "$CREDENTIALS" == failure || "$APP_TOKEN" == failure ]]; then
             cd_status=BLOCKED
             reason='跨仓 App 凭据缺失、无效或无 Web 仓库读取权限'
+          elif [[ "$RELEASE_ORDER" == failure ]]; then
+            ci_status=PASS
+            cd_status=BLOCKED
+            reason='自动发布无法确认继承当前线上版本，详见门禁日志'
           elif [[ "$GATE" == failure ]]; then
             ci_status='NOT VERIFIED'
             cd_status=BLOCKED

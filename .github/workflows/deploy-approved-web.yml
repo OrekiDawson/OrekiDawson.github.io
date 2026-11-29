@@ -1,4 +1,5 @@
 name: Pages 正式部署与线上验证
+run-name: Web release ${{ github.event.client_payload.request_id || github.run_id }}
 
 'on':
   repository_dispatch:
@@ -31,6 +32,7 @@ jobs:
     outputs:
       source_sha: ${{ steps.verify.outputs.sha }}
       ci_run_id: ${{ steps.verify.outputs.ci_run_id }}
+      version: ${{ steps.verify.outputs.version }}
       trigger: ${{ steps.authorize.outcome }}
       credentials: ${{ steps.credentials.outcome }}
       app_token: ${{ steps.web_token.outcome }}
@@ -85,12 +87,21 @@ jobs:
           GH_TOKEN: ${{ steps.web_token.outputs.token || github.token }}
           SHA: ${{ inputs.approved_sha || github.event.client_payload.approved_sha }}
           CI_RUN: ${{ inputs.web_ci_run_id || github.event.client_payload.web_ci_run_id }}
+          VERSION: ${{ github.event.client_payload.mod_version }}
+          REQUEST_ID: ${{ github.event.client_payload.request_id }}
           SOURCE: OrekiDawson/AD-Oreki-Edition-Web
         shell: bash
         run: |
           set -euo pipefail
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::FAIL：源码 SHA 格式无效"; exit 1; }
           [[ "$CI_RUN" =~ ^[0-9]+$ ]] || { echo "::error::FAIL：CI Run ID 格式无效"; exit 1; }
+          if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
+            [[ "$REQUEST_ID" =~ ^[0-9]+-[0-9]+$ && "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$ ]] || exit 1
+            [[ "$(gh api "repos/$SOURCE/branches/main" --jq .commit.sha)" == "$SHA" ]] || {
+              echo '::error::BLOCKED：自动发布候选已被更新的 Web main 取代'
+              exit 1
+            }
+          fi
           actual="$(gh api "repos/$SOURCE/commits/$SHA" --jq '.sha')"
           [[ "$actual" == "$SHA" ]] || exit 1
           status="$(gh api "repos/$SOURCE/compare/main...$SHA" --jq '.status')"
@@ -110,6 +121,7 @@ jobs:
           ' >/dev/null || { echo "::error::Mobile Chromium not PASS"; exit 1; }
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "ci_run_id=$CI_RUN" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "::notice::PASS：已批准 Web SHA $SHA / Web CI $CI_RUN 通过部署门禁"
       - name: 避免延迟到达的自动发布覆盖较新版本
         id: release_order
@@ -178,6 +190,7 @@ jobs:
         env:
           SHA: ${{ needs.gate.outputs.source_sha }}
           CI_RUN: ${{ needs.gate.outputs.ci_run_id }}
+          VERSION: ${{ needs.gate.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -195,8 +208,8 @@ jobs:
           done
           test -f _site/CNAME
           grep -Fxq 'oreki.net' _site/CNAME
-          jq -nc --arg sha "$SHA" --argjson run "$CI_RUN" \
-            '{web_sha:$sha,web_ci_run_id:$run}' > _site/deployment.json
+          jq -nc --arg sha "$SHA" --argjson run "$CI_RUN" --arg version "$VERSION" \
+            '{web_sha:$sha,web_ci_run_id:$run,mod_version:(if $version == "" then null else $version end)}' > _site/deployment.json
           python3 web-source/scripts/check_pages_staging.py _site
           node --check _site/src/main.js
           node --check _site/src/game.js
@@ -263,6 +276,7 @@ jobs:
           SHA: ${{ needs.gate.outputs.source_sha }}
           CI_RUN: ${{ needs.gate.outputs.ci_run_id }}
           SITE_SHA: ${{ steps.stage.outputs.sha256 }}
+          VERSION: ${{ needs.gate.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -272,8 +286,9 @@ jobs:
             if curl --fail --silent --show-error --max-time 15 \
               "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT" \
               | jq -e --arg sha "$SHA" --argjson ci "$CI_RUN" --arg site "$SITE_SHA" \
-                --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
-                '.web_sha == $sha and .web_ci_run_id == $ci and .site_manifest_sha256 == $site\n+                 and .pages_run_id == $run and .pages_run_attempt == $attempt' >/dev/null \
+                --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" --arg version "$VERSION" \
+                '.web_sha == $sha and .web_ci_run_id == $ci and .site_manifest_sha256 == $site
+                 and .pages_run_id == $run and .pages_run_attempt == $attempt and (.mod_version // "") == $version' >/dev/null \
               && actual_main="$(curl --fail --silent --show-error --max-time 15 \
                 "https://oreki.net/src/main.js?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT" | sha256sum | cut -d ' ' -f 1)" \
               && [[ "$actual_main" == "$expected_main" ]]; then
@@ -379,6 +394,8 @@ jobs:
         env:
           SHA: ${{ needs.gate.outputs.source_sha || inputs.approved_sha || github.event.client_payload.approved_sha }}
           CI_RUN: ${{ needs.gate.outputs.ci_run_id || inputs.web_ci_run_id || github.event.client_payload.web_ci_run_id }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          REQUEST_ID: ${{ github.event.client_payload.request_id }}
           GATE: ${{ needs.gate.result }}
           TRIGGER: ${{ needs.gate.outputs.trigger }}
           CREDENTIALS: ${{ needs.gate.outputs.credentials }}
@@ -447,7 +464,10 @@ jobs:
           # Invalid dispatch input is excluded from the receipt and Markdown summary.
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || SHA=''
           [[ "$CI_RUN" =~ ^[0-9]+$ ]] || CI_RUN=''
+          [[ "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$ ]] || VERSION=''
+          [[ "$REQUEST_ID" =~ ^[0-9]+-[0-9]+$ ]] || REQUEST_ID=''
           jq -n --arg sha "$SHA" --arg ci_run "$CI_RUN" --arg ci_status "$ci_status" \
+            --arg version "$VERSION" --arg request "$REQUEST_ID" \
             --arg cd_status "$cd_status" --arg reason "$reason" --arg run "$GITHUB_RUN_ID" \
             --arg attempt "$GITHUB_RUN_ATTEMPT" --arg run_url "$run_url" --arg history "$history_url" \
             --arg site_sha "$SITE_SHA" --arg artifact_id "$ARTIFACT_ID" --arg artifact_sha "$ARTIFACT_SHA" --argjson elapsed "$elapsed" \
@@ -455,7 +475,7 @@ jobs:
             --arg smoke "$LIVE_SMOKE" --arg evidence "$EVIDENCE" '
             def nullable: if . == "" then null else . end;
             {schema_version:1,channel:"GitHub Pages",url:"https://oreki.net",
-             version:($sha|nullable),web_sha:($sha|nullable),web_ci_run_id:($ci_run|nullable),ci_status:$ci_status,
+             version:($version|nullable),request_id:($request|nullable),web_sha:($sha|nullable),web_ci_run_id:($ci_run|nullable),ci_status:$ci_status,
              cd_status:$cd_status,failure_reason:($reason|nullable),pages_run_id:$run,pages_run_attempt:$attempt,
              run_url:$run_url,deploy_elapsed_seconds:$elapsed,site_manifest_sha256:($site_sha|nullable),
              pages_artifact_id:($artifact_id|nullable),pages_artifact_tar_sha256:($artifact_sha|nullable),

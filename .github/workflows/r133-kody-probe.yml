@@ -31,7 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: "41"
-          EXPECTED_HEAD_SHA: "f13b05c5c924a623d07bf0ba485f8f1b018a99f3"
+          EXPECTED_HEAD_SHA: "a65c142756185d31a3cd8433ac9d74b0725882ad"
           WEB_SOURCE: OrekiDawson/AD-Oreki-Edition-Web
           WEB_SHA: 536f9edb810aa07040c239bf1353315a6777ae0c
           WEB_SCRIPT_SHA256: 0a1cd584847d7378043f25e3618f22d121e02f80a71a18869667c1c340d18a2f

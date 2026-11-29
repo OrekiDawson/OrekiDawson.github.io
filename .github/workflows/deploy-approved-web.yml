@@ -383,7 +383,7 @@ jobs:
         run: |
           set -euo pipefail
           if previous="$(curl --fail --silent --show-error --max-time 15 \
-            "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT" \
+            "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT&phase=before-publish" \
             | jq -ce '
               select(.web_sha | type == "string" and test("^[a-f0-9]{40}$")) |
               {web_sha,web_ci_run_id,pages_run_id,pages_run_attempt,site_manifest_sha256,

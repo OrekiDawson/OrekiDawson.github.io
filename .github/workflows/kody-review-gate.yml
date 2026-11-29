@@ -1,0 +1,92 @@
+name: 核验 Kody 审查
+
+# Shared checker pinned to an immutable Web commit. This workflow never checks
+# out or executes pull-request code, and it never calls a paid review service.
+'on':
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  check_run:
+    types: [created, completed, rerequested]
+  issue_comment:
+    types: [created, edited, deleted]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+  schedule:
+    - cron: '17-57/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  checks: write
+  contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: kody-review-gate-${{ github.event.pull_request.head.sha || github.event.check_run.head_sha || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    name: 核验官方 Kody 回执并写入 PR HEAD
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request_review' ||
+      github.event_name == 'pull_request_review_comment' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       (github.event.comment.author_association == 'OWNER' || github.event.comment.user.login == 'kody-ai[bot]')) ||
+      (github.event.check_run.app.id == 413034 && github.event.check_run.name == 'Kody Code Review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 更新独立审查检查
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.check_run.head_sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          WEB_SOURCE: OrekiDawson/AD-Oreki-Edition-Web
+          WEB_SHA: 64dd162e5c0a5d86359be60ed49f88b6904006e1
+          WEB_SCRIPT_SHA256: 290c45a033308b206c4c0e3cc4587c2f36020b38cb49d46193d722da4c6ca3b6
+        shell: bash
+        run: |
+          set -euo pipefail
+          checker="$RUNNER_TEMP/check_kody_review.sh"
+          gh api --header 'Accept: application/vnd.github.raw' \
+            "repos/$WEB_SOURCE/contents/scripts/check_kody_review.sh?ref=$WEB_SHA" > "$checker"
+          printf '%s  %s\n' "$WEB_SCRIPT_SHA256" "$checker" | sha256sum --check --status
+          # The Contents API has a 1 MiB response ceiling; refuse silent truncation.
+          [[ "$(wc -c < "$checker")" -eq 3223 ]]
+          chmod 0700 "$checker"
+
+          if [[ -n "$PR_NUMBER" ]]; then
+            candidates="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" | jq '[.]')"
+          elif [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            candidates="$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls?per_page=100")"
+          else
+            candidates="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&per_page=100" | jq 'add')"
+          fi
+          name='Kody Review Gate'
+          rows="$(jq -r --arg sha "$HEAD_SHA" '.[] | select(.state == "open" and .base.ref == "main" and
+            ($sha == "" or .head.sha == $sha)) | [.number,.head.sha] | @tsv' <<< "$candidates")"
+          while IFS=$'\t' read -r number sha; do
+            [[ -n "$number" ]] || continue
+            result=failure
+            if summary="$(bash "$checker" "$sha" "$number")"; then
+              result=success
+            fi
+            if [[ -z "$summary" ]]; then summary='已核验官方审查结果与所有线程。'; fi
+            existing="$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=Kody%20Review%20Gate&per_page=100" \
+              --jq '[.check_runs[] | select(.app.slug == "github-actions" and .name == "Kody Review Gate")] | max_by(.id).id // empty')"
+            if [[ -n "$existing" ]]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/check-runs/$existing" \
+                -f status=completed -f "conclusion=$result" -f "output[title]=$name" -f "output[summary]=$summary" >/dev/null
+            else
+              gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" \
+                -f "name=$name" -f "head_sha=$sha" -f status=completed -f "conclusion=$result" \
+                -f "output[title]=$name" -f "output[summary]=$summary" >/dev/null
+            fi
+          done <<< "$rows"

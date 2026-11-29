@@ -40,6 +40,14 @@ class PagesDeployIdempotencyTests(unittest.TestCase):
         self.assertIn('"$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true', TEXT)
         self.assertIn('绑定线上失败部署 run $live_run attempt $live_attempt', TEXT)
 
+    def test_lint_and_rerun_evidence_regressions_are_closed(self):
+        self.assertNotIn('case failure in', TEXT)
+        self.assertIn('pages-live-mobile-success-${{ github.run_attempt }}', TEXT)
+        self.assertIn('pages-live-mobile-failure-${{ github.run_attempt }}', TEXT)
+        self.assertIn('"$DEPLOY" == cancelled || "$DEPLOY" == timed_out', TEXT)
+        self.assertIn('"$GATE" == cancelled || "$GATE" == timed_out', TEXT)
+        self.assertIn('Pages 已发布，但后续线上验证或证据步骤失败', TEXT)
+
     def test_receipt_records_idempotency_and_recovery(self):
         self.assertIn('idempotency:{reused_verified_receipt:', TEXT)
         self.assertIn('force_redeploy:($force_redeploy == "true")', TEXT)

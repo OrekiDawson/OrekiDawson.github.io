@@ -485,7 +485,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v7
         with:
-          name: pages-live-mobile-success
+          name: pages-live-mobile-success-${{ github.run_attempt }}
           path: web-source/pages-live-smoke.png
           if-no-files-found: error
           retention-days: 7
@@ -493,7 +493,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: pages-live-mobile-failure
+          name: pages-live-mobile-failure-${{ github.run_attempt }}
           path: |
             web-source/pages-live-smoke.png
             web-source/pages-live-smoke-failure.png
@@ -552,21 +552,36 @@ jobs:
             elif [[ "$FORCE_REDEPLOY" == true && "$DEPLOY" == skipped ]]; then
               cd_status=BLOCKED
               reason='受控恢复部署未执行'
+            elif [[ "$DEPLOY" == failure && "$PUBLISH" == success ]]; then
+              cd_status=FAIL
+              reason='Pages 已发布，但后续线上验证或证据步骤失败；线上状态已变化，请核对部署历史'
             elif [[ "$DEPLOY" == failure ]]; then
               cd_status=FAIL
-              case failure in
-                "$STAGING") reason='站点组装或制品校验失败' ;;
-                "$BROWSER_SETUP") reason='Chromium 冒烟环境准备失败' ;;
-                "$PUBLISH") reason='GitHub Pages 部署失败' ;;
-                "$LIVE_IDENTITY") reason='线上部署身份或关键资源哈希未通过' ;;
-                "$LIVE_SMOKE") reason='移动浏览器游戏验收失败' ;;
-                "$EVIDENCE") reason='线上浏览器证据归档失败' ;;
-                *) reason='部署准备或环境门禁失败，详见运行日志' ;;
-              esac
+              if [[ "$STAGING" == failure ]]; then
+                reason='站点组装或制品校验失败'
+              elif [[ "$BROWSER_SETUP" == failure ]]; then
+                reason='Chromium 冒烟环境准备失败'
+              elif [[ "$PUBLISH" == failure ]]; then
+                reason='GitHub Pages 部署失败'
+              elif [[ "$LIVE_IDENTITY" == failure ]]; then
+                reason='线上部署身份或关键资源哈希未通过'
+              elif [[ "$LIVE_SMOKE" == failure ]]; then
+                reason='移动浏览器游戏验收失败'
+              elif [[ "$EVIDENCE" == failure ]]; then
+                reason='线上浏览器证据归档失败'
+              else
+                reason='部署准备或环境门禁失败，详见运行日志'
+              fi
             elif [[ "$DEPLOY" == skipped ]]; then
               cd_status=BLOCKED
               reason='部署任务被环境或调度门禁阻止'
+            elif [[ "$DEPLOY" == cancelled || "$DEPLOY" == timed_out ]]; then
+              cd_status=BLOCKED
+              reason='发布任务被取消或超时，线上状态未确认，请核对部署历史'
             fi
+          elif [[ "$GATE" == cancelled || "$GATE" == timed_out ]]; then
+            cd_status=BLOCKED
+            reason='发布门禁被取消或超时，线上状态未确认，请核对部署历史'
           elif [[ "$TRIGGER" == failure ]]; then
             cd_status=BLOCKED
             reason='自动发布事件未由已授权的 GitHub App 发送'

@@ -84,6 +84,19 @@ class PagesDeployIdempotencyTests(unittest.TestCase):
         self.assertNotIn('recovery_pages_run_id:', TEXT)
         self.assertNotIn('recovery_pages_run_attempt:', TEXT)
 
+    def test_live_identity_retries_bypass_pages_cdn_cache(self):
+        live_identity = TEXT.split("id: live_identity", 1)[1].split(
+            "id: live_smoke", 1
+        )[0]
+        self.assertIn(
+            "deployment.json?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT&probe=$attempt",
+            live_identity,
+        )
+        self.assertIn(
+            "src/main.js?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT&probe=$attempt",
+            live_identity,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

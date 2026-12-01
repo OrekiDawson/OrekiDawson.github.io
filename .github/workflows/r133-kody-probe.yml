@@ -1,82 +1,16 @@
 name: R133 Kody Gate 隔离验证
-
-# 只由受控验证分支的 push 触发。不会检出或执行目标 PR 代码，也不会触发付费审查。
 'on':
   push:
     branches: [r133/kody-probe-pages]
-
 permissions:
-  checks: write
   contents: read
-  issues: read
-  pull-requests: read
-
-concurrency:
-  group: kody-review-gate
-  cancel-in-progress: false
-
 jobs:
-  probe:
-    name: 核验官方 Kody 回执并写入 PR HEAD
+  test:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: 验证 Gate caller 契约
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/tests -p 'test_kody_review_gate.py' -v
-      - name: 对现有 PR 生成真实 Gate 回执
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: "41"
-          EXPECTED_HEAD_SHA: "7044a40a38529f4830f2c51e5dba5dae18493728"
-          WEB_SOURCE: OrekiDawson/AD-Oreki-Edition-Web
-          WEB_SHA: 536f9edb810aa07040c239bf1353315a6777ae0c
-          WEB_SCRIPT_SHA256: 0a1cd584847d7378043f25e3618f22d121e02f80a71a18869667c1c340d18a2f
-        shell: bash
-        run: |
-          set -euo pipefail
-          checker="$RUNNER_TEMP/check_kody_review.sh"
-          gh api --header 'Accept: application/vnd.github.raw' \
-            "repos/$WEB_SOURCE/contents/scripts/check_kody_review.sh?ref=$WEB_SHA" > "$checker"
-          printf '%s  %s\n' "$WEB_SCRIPT_SHA256" "$checker" | sha256sum --check --status
-          [[ "$(wc -c < "$checker")" -eq 3339 ]]
-          bash -n "$checker"
-
-          sha="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')"
-          [[ "$sha" == "$EXPECTED_HEAD_SHA" ]] || {
-            echo "::error::目标 PR HEAD 已变化：$sha"
-            exit 1
-          }
-          result=failure
-          if summary="$(bash "$checker" "$sha" "$PR_NUMBER")"; then
-            result=success
-          fi
-          [[ -n "$summary" ]] || summary='已核验官方审查结果与所有线程。'
-
-          current="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')"
-          [[ "$current" == "$sha" ]] || {
-            echo "::error::核验期间 PR HEAD 已变化，拒绝写入过期 Check"
-            exit 1
-          }
-          name='Kody Review Gate'
-          existing="$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=Kody%20Review%20Gate&per_page=100" \
-            --jq '[.check_runs[] | select(.app.slug == "github-actions" and .name == "Kody Review Gate")] | max_by(.id).id // empty')"
-          if [[ -n "$existing" ]]; then
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/check-runs/$existing" \
-              -f status=completed -f "conclusion=$result" -f "output[title]=$name" -f "output[summary]=$summary" >/dev/null
-          else
-            gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" \
-              -f "name=$name" -f "head_sha=$sha" -f status=completed -f "conclusion=$result" \
-              -f "output[title]=$name" -f "output[summary]=$summary" >/dev/null
-          fi
-          {
-            echo "### Kody Gate 隔离验证"
-            echo
-            echo "- PR: #$PR_NUMBER"
-            echo "- HEAD: \`$sha\`"
-            echo "- Result: \`$result\`"
-            echo "- Summary: $summary"
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: 测试 SHA 聚合和过期状态保护
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/kody-probe -p 'test_*.py' -v

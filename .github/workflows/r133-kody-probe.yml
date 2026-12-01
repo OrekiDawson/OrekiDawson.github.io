@@ -4,6 +4,9 @@ name: R133 Kody Gate 隔离验证
     branches: [r133/kody-probe-pages]
 permissions:
   contents: read
+  checks: read
+  issues: read
+  pull-requests: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -14,3 +17,26 @@ jobs:
           persist-credentials: false
       - name: 测试 SHA 聚合和过期状态保护
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/kody-probe -p 'test_*.py' -v
+      - name: 只读核验真实 Kody 回执及未解决线程
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: 6cb8e7bae5a32a09a551401b4e15aa3f934173f5
+          WEB_SHA: b9da020ebb0c0af484fdb7411d3eab87c7551066
+          WEB_HASH: f29ceb9761ecf88edb965f55b80fe8c8b88d39c330084a5a97f0ec136134413f
+        shell: bash
+        run: |
+          set -euo pipefail
+          current="$(gh api "repos/$GITHUB_REPOSITORY/pulls/41" --jq .head.sha)"
+          [[ "$current" == "$EXPECTED_SHA" ]] || { echo 'HEAD changed; fixture no longer applicable'; exit 1; }
+          checker="$RUNNER_TEMP/check_kody_review.sh"
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/OrekiDawson/AD-Oreki-Edition-Web/contents/scripts/check_kody_review.sh?ref=$WEB_SHA" > "$checker"
+          printf '%s  %s\n' "$WEB_HASH" "$checker" | sha256sum --check --status
+          [[ "$(wc -c < "$checker")" -eq 4906 ]]
+          if summary="$(bash "$checker" "$current" 41)"; then
+            echo 'Unexpected success while unresolved findings are expected'
+            exit 1
+          fi
+          printf '%s\n' "$summary"
+          [[ "$summary" == 'PR HEAD 已变化、存在未解决线程或变更请求，或无法读取审查状态' ]]
+          echo 'PASS: real unresolved review state refused; no check was written'

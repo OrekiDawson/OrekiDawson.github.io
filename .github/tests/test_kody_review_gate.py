@@ -22,6 +22,7 @@ if '/pulls?' in ' '.join(args):
  open(count_file,'w').write(str(count))
  if case=='changed':
   records=[pr(1,'a' if count==1 else 'c'),pr(2,'b')]
+ elif case=='added' and count>1: records=[pr(1,'a'),pr(2,'a'),pr(3,'a')]
  else: records=[pr(1,'a'),pr(2,'a')]
  print(json.dumps([records]))
 elif '/commits/' in ' '.join(args):
@@ -80,6 +81,12 @@ class GateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("head_sha=" + "a" * 40, calls)
         self.assertIn("head_sha=" + "b" * 40, calls)
+
+    def test_new_same_sha_pr_forces_failure(self):
+        result, calls = self.run_case("added")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("conclusion=failure", calls)
+        self.assertNotIn("conclusion=success", calls)
 
     def test_check_write_failure_fails_job(self):
         result, calls = self.run_case("write_failure")

@@ -21,13 +21,14 @@ while IFS= read -r sha; do
   done < <(jq -r '.[]' <<< "$numbers")
   latest="$(snapshot)"
   current="$(jq -c --arg sha "$sha" '[.[] | select(.sha == $sha) | .number] | sort' <<< "$latest")"
-  if [[ "$current" != "$numbers" ]]; then
-    echo "::warning::PR association changed during verification for $sha"
-    continue
-  fi
   result=success
   summary="所有关联 PR 的官方审查与线程已核验"
-  if (( ${#blocked[@]} )); then
+  if [[ "$current" != "$numbers" ]]; then
+    echo "::warning::PR association changed during verification for $sha"
+    [[ "$current" != '[]' ]] || continue
+    result=failure
+    summary="关联 PR 在核验期间变化，等待重新核验"
+  elif (( ${#blocked[@]} )); then
     result=failure
     summary="关联 PR 未通过官方审查核验: ${blocked[*]}"
   fi

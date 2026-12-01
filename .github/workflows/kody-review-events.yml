@@ -1,0 +1,15 @@
+name: Kody Review Event Observer
+'on':
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Review event observed; trusted workflow will reread GitHub state.'

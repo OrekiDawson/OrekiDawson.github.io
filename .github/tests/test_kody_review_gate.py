@@ -23,6 +23,7 @@ if '/pulls?' in ' '.join(args):
  if case=='changed':
   records=[pr(1,'a' if count==1 else 'c'),pr(2,'b')]
  elif case=='added' and count>1: records=[pr(1,'a'),pr(2,'a'),pr(3,'a')]
+ elif case=='orphan': records=[pr(2,'b')]
  else: records=[pr(1,'a'),pr(2,'a')]
  print(json.dumps([records]))
 elif '/commits/' in ' '.join(args):
@@ -48,6 +49,8 @@ class GateTests(unittest.TestCase):
             checker.write_text('if [[ "$CASE" == mixed && "$2" == 2 ]]; then exit 1; fi\nexit 0\n')
             env = os.environ | {"PATH": d + ":" + os.environ["PATH"], "CALLS": str(path / "calls"),
                                 "COUNT": str(path / "count"), "CASE": case, "GITHUB_REPOSITORY": "owner/repo"}
+            if case == "orphan":
+                env["EVENT_BEFORE"] = "a" * 40
             result = subprocess.run(["bash", str(SCRIPT), str(checker)], env=env, capture_output=True, text=True)
             calls = (path / "calls").read_text() if (path / "calls").exists() else ""
             return result, calls
@@ -79,7 +82,16 @@ class GateTests(unittest.TestCase):
     def test_changed_head_does_not_stop_other_sha(self):
         result, calls = self.run_case("changed")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("head_sha=" + "a" * 40, calls)
+        self.assertIn("head_sha=" + "a" * 40, calls)
+        self.assertIn("conclusion=failure", calls)
+        self.assertIn("head_sha=" + "b" * 40, calls)
+        self.assertIn("conclusion=success", calls)
+
+    def test_old_sha_with_no_remaining_pr_is_invalidated(self):
+        result, calls = self.run_case("orphan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("head_sha=" + "a" * 40, calls)
+        self.assertIn("conclusion=failure", calls)
         self.assertIn("head_sha=" + "b" * 40, calls)
 
     def test_new_same_sha_pr_forces_failure(self):

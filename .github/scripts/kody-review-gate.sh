@@ -8,7 +8,8 @@ snapshot() {
       {number, sha: .head.sha}] | unique | sort_by(.sha, .number)'
 }
 candidates="$(snapshot)"
-shas="$(jq -r '[.[].sha] | unique[]' <<< "$candidates")"
+shas="$(jq -r --arg head "${EVENT_HEAD:-}" --arg before "${EVENT_BEFORE:-}" '
+  ([.[].sha] + [$head, $before] | map(select(test("^[0-9a-f]{40}$"))) | unique)[]' <<< "$candidates")"
 while IFS= read -r sha; do
   [[ -n "$sha" ]] || continue
   numbers="$(jq -c --arg sha "$sha" '[.[] | select(.sha == $sha) | .number] | sort' <<< "$candidates")"
@@ -23,11 +24,10 @@ while IFS= read -r sha; do
   current="$(jq -c --arg sha "$sha" '[.[] | select(.sha == $sha) | .number] | sort' <<< "$latest")"
   result=success
   summary="所有关联 PR 的官方审查与线程已核验"
-  if [[ "$current" != "$numbers" ]]; then
-    echo "::warning::PR association changed during verification for $sha"
-    [[ "$current" != '[]' ]] || continue
+  if [[ "$current" != "$numbers" || "$current" == '[]' ]]; then
+    echo "::warning::PR association changed or absent during verification for $sha"
     result=failure
-    summary="关联 PR 在核验期间变化，等待重新核验"
+    summary="关联 PR 已变化或不存在，等待重新核验"
   elif (( ${#blocked[@]} )); then
     result=failure
     summary="关联 PR 未通过官方审查核验: ${blocked[*]}"

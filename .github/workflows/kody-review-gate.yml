@@ -1,0 +1,59 @@
+name: 核验 Kody 审查
+'on':
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+  check_run:
+    types: [created, completed, rerequested]
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_run:
+    workflows: ["Kody Review Event Observer"]
+    types: [completed]
+  schedule:
+    - cron: '17-57/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  checks: write
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  reconcile:
+    name: 核验官方 Kody 回执并写入 PR HEAD
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_run' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       (github.event.comment.author_association == 'OWNER' || github.event.comment.user.login == 'kody-ai[bot]')) ||
+      (github.event.check_run.app.id == 413034 && github.event.check_run.name == 'Kody Code Review')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: kody-review-gate
+      cancel-in-progress: false
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: 核验并更新真实门禁
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          WEB_SHA: b9da020ebb0c0af484fdb7411d3eab87c7551066
+          WEB_SCRIPT_SHA256: f29ceb9761ecf88edb965f55b80fe8c8b88d39c330084a5a97f0ec136134413f
+        shell: bash
+        run: |
+          set -euo pipefail
+          checker="$RUNNER_TEMP/check_kody_review.sh"
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/OrekiDawson/AD-Oreki-Edition-Web/contents/scripts/check_kody_review.sh?ref=$WEB_SHA" > "$checker"
+          printf '%s  %s\n' "$WEB_SCRIPT_SHA256" "$checker" | sha256sum --check --status
+          [[ "$(wc -c < "$checker")" -eq 4906 ]]
+          bash .github/scripts/kody-review-gate.sh "$checker"

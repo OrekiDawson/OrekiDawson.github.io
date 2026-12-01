@@ -1,6 +1,9 @@
 name: Pages 正式部署与线上验证
+run-name: Web release ${{ github.event.client_payload.request_id || github.run_id }}
 
 'on':
+  repository_dispatch:
+    types: [approved-web-deployment]
   workflow_dispatch:
     inputs:
       approved_sha:
@@ -11,6 +14,11 @@ name: Pages 正式部署与线上验证
         description: Successful Web CI push run for that exact SHA
         type: string
         required: true
+      force_redeploy:
+        description: Only for controlled recovery after a failed or stale live deployment
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -23,24 +31,87 @@ concurrency:
 jobs:
   gate:
     name: 验证已批准的 Web CI
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       source_sha: ${{ steps.verify.outputs.sha }}
       ci_run_id: ${{ steps.verify.outputs.ci_run_id }}
+      version: ${{ steps.verify.outputs.version }}
+      trigger: ${{ steps.authorize.outcome }}
+      credentials: ${{ steps.credentials.outcome }}
+      app_token: ${{ steps.web_token.outcome }}
+      release_order: ${{ steps.release_order.outcome }}
+      already_verified: ${{ steps.release_order.outputs.already_verified }}
+      force_redeploy: ${{ steps.release_order.outputs.force_redeploy }}
     steps:
+      - name: 校验自动发布事件的发件 App
+        id: authorize
+        env:
+          EVENT: ${{ github.event_name }}
+          SENDER_ID: ${{ github.event.sender.id }}
+          SENDER_TYPE: ${{ github.event.sender.type }}
+          RELEASE_BOT_ID: ${{ vars.PAGES_RELEASE_DISPATCH_APP_BOT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" == workflow_dispatch ]]; then exit 0; fi
+          if [[ "$EVENT" == repository_dispatch && "$SENDER_TYPE" == Bot && "$RELEASE_BOT_ID" =~ ^[0-9]+$ && "$SENDER_ID" == "$RELEASE_BOT_ID" ]]; then
+            exit 0
+          fi
+          echo '::error::BLOCKED：自动发布事件未由已授权的 GitHub App 发送'
+          exit 1
+      - name: 检查跨仓读取凭据配置
+        id: credentials
+        env:
+          APP_ID: ${{ vars.PAGES_WEB_READ_APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.PAGES_WEB_READ_APP_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$APP_ID" && -z "$APP_PRIVATE_KEY" ]]; then
+            echo 'mode=public' >> "$GITHUB_OUTPUT"
+          elif [[ "$APP_ID" =~ ^[0-9]+$ && -n "$APP_PRIVATE_KEY" ]]; then
+            echo 'mode=app' >> "$GITHUB_OUTPUT"
+          else
+            echo '::error::BLOCKED：Pages Web 读取 App 的 ID 或私钥缺失或无效'
+            exit 1
+          fi
+      - name: 生成 Web 仓库只读短期 Token
+        id: web_token
+        if: steps.credentials.outputs.mode == 'app'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PAGES_WEB_READ_APP_ID }}
+          private-key: ${{ secrets.PAGES_WEB_READ_APP_PRIVATE_KEY }}
+          owner: OrekiDawson
+          repositories: AD-Oreki-Edition-Web
+          permission-actions: read
+          permission-contents: read
       - name: 检查不可变 Web SHA 与真实 CI 成功结果
         id: verify
         env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ inputs.approved_sha }}
-          CI_RUN: ${{ inputs.web_ci_run_id }}
+          GH_TOKEN: ${{ steps.web_token.outputs.token || github.token }}
+          SHA: ${{ inputs.approved_sha || github.event.client_payload.approved_sha }}
+          CI_RUN: ${{ inputs.web_ci_run_id || github.event.client_payload.web_ci_run_id }}
+          VERSION: ${{ github.event.client_payload.mod_version }}
+          REQUEST_ID: ${{ github.event.client_payload.request_id }}
           SOURCE: OrekiDawson/AD-Oreki-Edition-Web
         shell: bash
         run: |
           set -euo pipefail
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::FAIL：源码 SHA 格式无效"; exit 1; }
           [[ "$CI_RUN" =~ ^[0-9]+$ ]] || { echo "::error::FAIL：CI Run ID 格式无效"; exit 1; }
+          if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
+            [[ "$REQUEST_ID" =~ ^[0-9]+-[0-9]+$ && "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$ ]] || exit 1
+            [[ "$(gh api "repos/$SOURCE/branches/main" --jq .commit.sha)" == "$SHA" ]] || {
+              echo '::error::BLOCKED：自动发布候选已被更新的 Web main 取代'
+              exit 1
+            }
+          fi
           actual="$(gh api "repos/$SOURCE/commits/$SHA" --jq '.sha')"
           [[ "$actual" == "$SHA" ]] || exit 1
           status="$(gh api "repos/$SOURCE/compare/main...$SHA" --jq '.status')"
@@ -58,15 +129,156 @@ jobs:
           echo "$jobs" | jq -e '
             [.jobs[] | select(.name == "Mobile Chromium smoke" and .conclusion == "success")] | length == 1
           ' >/dev/null || { echo "::error::Mobile Chromium not PASS"; exit 1; }
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "ci_run_id=$CI_RUN" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "sha=$SHA" "ci_run_id=$CI_RUN" "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "::notice::PASS：已批准 Web SHA $SHA / Web CI $CI_RUN 通过部署门禁"
+      - name: 校验发布顺序并绑定线上部署回执
+        id: release_order
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEB_READ_TOKEN: ${{ steps.web_token.outputs.token || github.token }}
+          SHA: ${{ steps.verify.outputs.sha }}
+          CI_RUN: ${{ steps.verify.outputs.ci_run_id }}
+          VERSION: ${{ steps.verify.outputs.version }}
+          EVENT: ${{ github.event_name }}
+          FORCE_REDEPLOY: ${{ inputs.force_redeploy }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'already_verified=false' >> "$GITHUB_OUTPUT"
+
+          if [[ "$EVENT" == workflow_dispatch && "$FORCE_REDEPLOY" == true ]]; then
+            echo 'force_redeploy=true' >> "$GITHUB_OUTPUT"
+            echo "::warning::受控恢复目标 Web SHA $SHA 已通过主干归属及 CI $CI_RUN 核验"
+            exit 0
+          fi
+          echo 'force_redeploy=false' >> "$GITHUB_OUTPUT"
+
+          if ! live="$(curl --fail --silent --show-error --max-time 15 \
+            "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID" \
+            | jq -ce '
+              select(.web_sha | type == "string" and test("^[0-9a-f]{40}$"))
+            ')"; then
+            echo '::error::BLOCKED：无法确认当前线上源码 SHA'
+            exit 1
+          fi
+          live_sha="$(jq -r '.web_sha' <<< "$live")"
+          if [[ "$SHA" != "$live_sha" ]]; then
+            status="$(GH_TOKEN="$WEB_READ_TOKEN" gh api \
+              "repos/OrekiDawson/AD-Oreki-Edition-Web/compare/$live_sha...$SHA" --jq '.status')"
+            if [[ "$status" != ahead ]]; then
+              echo '::error::BLOCKED：普通发布的源码须继承当前线上版本，回滚须显式启用 force_redeploy'
+              exit 1
+            fi
+            echo "::notice::线上 SHA $live_sha 将更新为 $SHA"
+            exit 0
+          fi
+
+          if ! jq -e '
+            (.web_ci_run_id | type == "number") and
+            (.pages_run_id | tostring | test("^[1-9][0-9]*$")) and
+            (.pages_run_attempt | tostring | test("^[1-9][0-9]*$")) and
+            (.site_manifest_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+          ' <<< "$live" >/dev/null; then
+            echo '::error::BLOCKED：同 SHA 的线上身份缺少可绑定的部署 run/attempt'
+            exit 1
+          fi
+
+          live_run="$(jq -r '.pages_run_id' <<< "$live")"
+          live_attempt="$(jq -r '.pages_run_attempt' <<< "$live")"
+          if ! exact="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$live_run/attempts/$live_attempt")"; then
+            echo '::error::BLOCKED：无法读取线上记录的精确 Pages attempt'
+            exit 1
+          fi
+          echo "$exact" | jq -e --argjson attempt "$live_attempt" '
+            .path == ".github/workflows/deploy-approved-web.yml" and
+            .status == "completed" and .run_attempt == $attempt and
+            (.event == "workflow_dispatch" or .event == "repository_dispatch") and .head_branch == "main"
+          ' >/dev/null || {
+            echo '::error::BLOCKED：线上记录不是可绑定的 Pages main 部署 attempt'
+            exit 1
+          }
+
+          artifact_name="pages-delivery-receipt-$live_attempt"
+          artifacts="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$live_run/artifacts?per_page=100")"
+          artifact_id="$(jq -r --arg name "$artifact_name" '
+            [.artifacts[] | select(.name == $name and .expired == false)] |
+            if length == 1 then .[0].id else empty end
+          ' <<< "$artifacts")"
+          [[ "$artifact_id" =~ ^[1-9][0-9]*$ ]] || {
+            echo '::error::BLOCKED：线上记录的精确 Pages attempt 缺少唯一未过期回执'
+            exit 1
+          }
+          receipt_dir="$RUNNER_TEMP/live-receipt"
+          mkdir -p "$receipt_dir"
+          gh api --header 'Accept: application/vnd.github+json' \
+            "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" > "$receipt_dir/receipt.zip"
+          unzip -q "$receipt_dir/receipt.zip" -d "$receipt_dir/content"
+          receipt="$(find "$receipt_dir/content" -type f -name 'pages-delivery-receipt.json' -print -quit)"
+          [[ -n "$receipt" ]] || {
+            echo '::error::BLOCKED：线上记录的精确 attempt 回执缺少 JSON'
+            exit 1
+          }
+          live_ci="$(jq -r '.web_ci_run_id' <<< "$live")"
+          live_site="$(jq -r '.site_manifest_sha256' <<< "$live")"
+          jq -e --arg sha "$live_sha" --arg ci "$live_ci" \
+            --arg run "$live_run" --arg attempt "$live_attempt" \
+            --arg site "$live_site" '
+            .web_sha == $sha and (.web_ci_run_id | tostring) == $ci and
+            (.pages_run_id | tostring) == $run and (.pages_run_attempt | tostring) == $attempt and
+            .site_manifest_sha256 == $site
+          ' "$receipt" >/dev/null || {
+            echo '::error::BLOCKED：线上 deployment.json 与精确 Pages 回执不一致'
+            exit 1
+          }
+          conclusion="$(jq -r '.conclusion' <<< "$exact")"
+          if [[ "$conclusion" == success ]]; then
+            jq -e --arg version "$VERSION" --arg event "$EVENT" '
+              .ci_status == "PASS" and .cd_status == "PASS" and
+              .steps.publish == "success" and .steps.identity == "success" and
+              .steps.browser == "success" and .steps.evidence == "success" and
+              ($event == "workflow_dispatch" or (.version // "") == $version)
+            ' "$receipt" >/dev/null || {
+              echo '::error::BLOCKED：同 SHA 的线上成功回执未完整通过'
+              exit 1
+            }
+            echo 'already_verified=true' >> "$GITHUB_OUTPUT"
+            echo '::notice::同 SHA 的线上成功部署可复用；强制恢复须显式 force_redeploy'
+            exit 0
+          fi
+
+          if [[ "$conclusion" != failure ]]; then
+            echo '::error::BLOCKED：线上精确 Pages attempt 不是成功或失败终态'
+            exit 1
+          fi
+          jq -e --arg version "$VERSION" --arg event "$EVENT" '
+            .ci_status == "PASS" and .cd_status == "FAIL" and
+            ($event == "workflow_dispatch" or (.version // "") == $version) and
+            ((.failure_reason // "") | length > 0)
+          ' "$receipt" >/dev/null || {
+            echo '::error::BLOCKED：线上失败回执未证明同 SHA 的真实 CD 失败'
+            exit 1
+          }
+          echo '::error::BLOCKED：线上部署失败，须手工 force_redeploy 恢复'
+          exit 1
 
   deploy:
     name: 准备、验证并部署不可变 Pages Artifact
     needs: gate
+    if: needs.gate.outputs.already_verified != 'true' || needs.gate.outputs.force_redeploy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      artifact_id: ${{ steps.site_artifact.outputs.artifact_id }}
+      artifact_sha256: ${{ steps.artifact_hash.outputs.sha256 }}
+      site_sha256: ${{ steps.stage.outputs.sha256 }}
+      staging: ${{ steps.stage.outcome }}
+      browser_setup: ${{ steps.install_browser.outcome }}
+      publish: ${{ steps.publish.outcome }}
+      live_identity: ${{ steps.live_identity.outcome }}
+      live_smoke: ${{ steps.live_smoke.outcome }}
+      evidence: ${{ steps.success_evidence.outcome }}
+      previous: ${{ steps.previous.outputs.identity }}
+      started_at: ${{ steps.start.outputs.timestamp }}
     environment:
       name: github-pages
       url: ${{ steps.publish.outputs.page_url }}
@@ -75,6 +287,9 @@ jobs:
       pages: write
       id-token: write
     steps:
+      - name: 记录部署开始时间
+        id: start
+        run: echo "timestamp=$(date +%s)" >> "$GITHUB_OUTPUT"
       - name: 检出 Pages 管理元数据
         uses: actions/checkout@v7
         with:
@@ -88,9 +303,11 @@ jobs:
           path: web-source
           persist-credentials: false
       - name: 组装站点，不修改 Pages main
+        id: stage
         env:
           SHA: ${{ needs.gate.outputs.source_sha }}
           CI_RUN: ${{ needs.gate.outputs.ci_run_id }}
+          VERSION: ${{ needs.gate.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -108,42 +325,38 @@ jobs:
           done
           test -f _site/CNAME
           grep -Fxq 'oreki.net' _site/CNAME
-          jq -nc --arg sha "$SHA" --argjson run "$CI_RUN" \
-            '{web_sha:$sha,web_ci_run_id:$run}' > _site/deployment.json
+          jq -nc --arg sha "$SHA" --argjson run "$CI_RUN" --arg version "$VERSION" \
+            --arg pages_run "$GITHUB_RUN_ID" --arg pages_attempt "$GITHUB_RUN_ATTEMPT" \
+            '{web_sha:$sha,web_ci_run_id:$run,mod_version:(if $version == "" then null else $version end),
+              pages_run_id:($pages_run|tonumber),pages_run_attempt:($pages_attempt|tonumber)}' > _site/deployment.json
           python3 web-source/scripts/check_pages_staging.py _site
           node --check _site/src/main.js
           node --check _site/src/game.js
+          if [[ -n "$(find _site -type l -print -quit)" ]]; then
+            echo '::error::站点制品不能包含符号链接'
+            exit 1
+          fi
+          site_sha="$(cd _site && find . -mindepth 1 -name '.*' -prune -o -type f ! -path ./deployment.json -print0 \
+            | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f 1)"
+          jq --arg site_sha "$site_sha" '.site_manifest_sha256 = $site_sha' \
+            _site/deployment.json > deployment.json
+          mv deployment.json _site/deployment.json
+          echo "sha256=$site_sha" >> "$GITHUB_OUTPUT"
           echo "PASS：已从 Web $SHA 准备不可变 Pages Artifact"
       - name: 配置 GitHub Pages
         uses: actions/configure-pages@v6
       - name: 上传已验证站点为 Pages Artifact
+        id: site_artifact
         uses: actions/upload-pages-artifact@v5
         with:
           path: _site
-      - name: 通过官方 GitHub Pages API 部署
-        id: publish
-        uses: actions/deploy-pages@v5
-      - name: 验证线上部署指向已批准 Web SHA
-        env:
-          SHA: ${{ needs.gate.outputs.source_sha }}
-          CI_RUN: ${{ needs.gate.outputs.ci_run_id }}
+      - name: 记录实际上传归档的 SHA-256
+        id: artifact_hash
         shell: bash
         run: |
           set -euo pipefail
-          for attempt in 1 2 3 4 5 6 7 8; do
-            echo "::notice::Checking deployed version, attempt $attempt"
-            if curl --fail --silent --show-error --max-time 15 \
-              "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID" \
-              | jq -e --arg sha "$SHA" --argjson ci "$CI_RUN" \
-                '.web_sha == $sha and .web_ci_run_id == $ci' >/dev/null; then
-              curl --fail --silent --show-error --max-time 15 https://oreki.net/src/main.js >/dev/null
-              echo "PASS：线上 oreki.net 正在提供已批准 Web $SHA"
-              exit 0
-            fi
-            if (( attempt < 8 )); then sleep 8; fi
-          done
-          echo "::error::FAIL：未能在 oreki.net 验证部署；禁止宣称生产 PASS"
-          exit 1
+          sha256="$(sha256sum "$RUNNER_TEMP/artifact.tar" | cut -d ' ' -f 1)"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
       - name: 为线上移动端浏览器冒烟测试配置 Node.js
         uses: actions/setup-node@v7
         with:
@@ -156,11 +369,69 @@ jobs:
             ~/.npm
           key: pages-live-chromium-${{ runner.os }}-${{ runner.arch }}-node26-${{ hashFiles('web-source/package-lock.json') }}-1.65.0-v1
       - name: 安装锁定版本线上浏览器冒烟运行器
+        id: install_browser
         working-directory: web-source
         run: |
           npm ci --ignore-scripts
           npx playwright install --with-deps chromium
+      - name: 记录当前线上版本的恢复入口
+        id: previous
+        env:
+          SHA: ${{ needs.gate.outputs.source_sha }}
+          FORCE_REDEPLOY: ${{ needs.gate.outputs.force_redeploy }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if previous="$(curl --fail --silent --show-error --max-time 15 \
+            "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT&phase=before-publish" \
+            | jq -ce '
+              select(.web_sha | type == "string" and test("^[a-f0-9]{40}$")) |
+              {web_sha,web_ci_run_id,pages_run_id,pages_run_attempt,site_manifest_sha256,
+               mod_version:(.mod_version | if type == "string" and test("^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$") then . else null end)}
+            ')"; then
+            echo "identity=$previous" >> "$GITHUB_OUTPUT"
+            previous_sha="$(jq -r '.web_sha' <<< "$previous")"
+            if [[ "$FORCE_REDEPLOY" == true && "$previous_sha" != "$SHA" ]]; then
+              previous_version="$(jq -r '.mod_version // "unknown"' <<< "$previous")"
+              echo "::warning::受控恢复将替换线上 Web SHA $previous_sha（$previous_version），目标为 $SHA"
+            fi
+          else
+            echo '::warning::当前线上版本身份无法读取，请使用 Pages 部署历史核对恢复入口'
+          fi
+      - name: 通过官方 GitHub Pages API 部署
+        id: publish
+        uses: actions/deploy-pages@v5
+      - name: 验证线上部署指向已批准 Web SHA
+        id: live_identity
+        env:
+          SHA: ${{ needs.gate.outputs.source_sha }}
+          CI_RUN: ${{ needs.gate.outputs.ci_run_id }}
+          SITE_SHA: ${{ steps.stage.outputs.sha256 }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected_main="$(sha256sum _site/src/main.js | cut -d ' ' -f 1)"
+          for attempt in 1 2 3 4 5 6 7 8; do
+            echo "::notice::Checking deployed version, attempt $attempt"
+            if curl --fail --silent --show-error --max-time 15 \
+              "https://oreki.net/deployment.json?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT&probe=$attempt" \
+              | jq -e --arg sha "$SHA" --argjson ci "$CI_RUN" --arg site "$SITE_SHA" \
+                --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" --arg version "$VERSION" \
+                '.web_sha == $sha and .web_ci_run_id == $ci and .site_manifest_sha256 == $site
+                 and .pages_run_id == $run and .pages_run_attempt == $attempt and (.mod_version // "") == $version' >/dev/null \
+              && actual_main="$(curl --fail --silent --show-error --max-time 15 \
+                "https://oreki.net/src/main.js?run=$GITHUB_RUN_ID&attempt=$GITHUB_RUN_ATTEMPT&probe=$attempt" | sha256sum | cut -d ' ' -f 1)" \
+              && [[ "$actual_main" == "$expected_main" ]]; then
+              echo "PASS：线上 oreki.net 正在提供已批准 Web $SHA"
+              exit 0
+            fi
+            if (( attempt < 8 )); then sleep 8; fi
+          done
+          echo "::error::FAIL：未能在 oreki.net 验证部署；禁止宣称生产 PASS"
+          exit 1
       - name: 在 Android Chrome 视口验证线上游戏
+        id: live_smoke
         working-directory: web-source
         env:
           EXPECTED_SHA: ${{ needs.gate.outputs.source_sha }}
@@ -215,21 +486,171 @@ jobs:
             }
             console.log('PASS：线上 oreki.net 已渲染，部署身份匹配，AM Tick 增长且导航交互成功；已记录预期 CSP 阻断 ' + expectedConsoleErrors.length + ' 条');
           } catch (error) {
-            await page.screenshot({ path: 'pages-live-smoke-failure.png', fullPage: false }).catch(() => {});
+            await page?.screenshot({ path: 'pages-live-smoke-failure.png', fullPage: false }).catch(() => {});
             throw error;
           } finally {
-            await context.tracing.stop({ path: 'pages-live-smoke-trace.zip' }).catch(() => {});
+            await context?.tracing.stop({ path: 'pages-live-smoke-trace.zip' }).catch(() => {});
             await browser.close();
           }
           JS
+      - name: 保存成功时的线上浏览器验收证据
+        id: success_evidence
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pages-live-mobile-success-${{ github.run_attempt }}
+          path: web-source/pages-live-smoke.png
+          if-no-files-found: error
+          retention-days: 7
       - name: 上传部署失败时的线上冒烟证据
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: pages-live-mobile-failure
+          name: pages-live-mobile-failure-${{ github.run_attempt }}
           path: |
             web-source/pages-live-smoke.png
             web-source/pages-live-smoke-failure.png
             web-source/pages-live-smoke-trace.zip
           if-no-files-found: ignore
           retention-days: 7
+  receipt:
+    name: 归档 Pages 交付回执
+    needs: [gate, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: 记录实际 CD 结果与恢复入口
+        env:
+          SHA: ${{ needs.gate.outputs.source_sha || inputs.approved_sha || github.event.client_payload.approved_sha }}
+          CI_RUN: ${{ needs.gate.outputs.ci_run_id || inputs.web_ci_run_id || github.event.client_payload.web_ci_run_id }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          REQUEST_ID: ${{ github.event.client_payload.request_id }}
+          GATE: ${{ needs.gate.result }}
+          TRIGGER: ${{ needs.gate.outputs.trigger }}
+          CREDENTIALS: ${{ needs.gate.outputs.credentials }}
+          APP_TOKEN: ${{ needs.gate.outputs.app_token }}
+          RELEASE_ORDER: ${{ needs.gate.outputs.release_order }}
+          ALREADY_VERIFIED: ${{ needs.gate.outputs.already_verified }}
+          FORCE_REDEPLOY: ${{ needs.gate.outputs.force_redeploy }}
+          DEPLOY: ${{ needs.deploy.result }}
+          STAGING: ${{ needs.deploy.outputs.staging }}
+          BROWSER_SETUP: ${{ needs.deploy.outputs.browser_setup }}
+          PUBLISH: ${{ needs.deploy.outputs.publish }}
+          LIVE_IDENTITY: ${{ needs.deploy.outputs.live_identity }}
+          LIVE_SMOKE: ${{ needs.deploy.outputs.live_smoke }}
+          EVIDENCE: ${{ needs.deploy.outputs.evidence }}
+          SITE_SHA: ${{ needs.deploy.outputs.site_sha256 }}
+          ARTIFACT_ID: ${{ needs.deploy.outputs.artifact_id }}
+          ARTIFACT_SHA: ${{ needs.deploy.outputs.artifact_sha256 }}
+          PREVIOUS: ${{ needs.deploy.outputs.previous }}
+          STARTED_AT: ${{ needs.deploy.outputs.started_at }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ci_status='NOT RUN'
+          cd_status='NOT RUN'
+          reason='发布任务未运行'
+          elapsed=null
+          if [[ "$STARTED_AT" =~ ^[0-9]+$ ]]; then elapsed=$(( $(date +%s) - STARTED_AT )); fi
+          if [[ "$GATE" == success ]]; then
+            ci_status=PASS
+            if [[ "$DEPLOY" == success && "$PUBLISH" == success && "$LIVE_IDENTITY" == success && "$LIVE_SMOKE" == success && "$EVIDENCE" == success ]]; then
+              cd_status=PASS
+              reason=''
+            elif [[ "$ALREADY_VERIFIED" == true && "$DEPLOY" == skipped && "$FORCE_REDEPLOY" != true ]]; then
+              cd_status=PASS
+              reason='同 SHA 复用已验证回执，未重复部署'
+            elif [[ "$FORCE_REDEPLOY" == true && "$DEPLOY" == skipped ]]; then
+              cd_status=BLOCKED
+              reason='受控恢复部署未执行'
+            elif [[ "$DEPLOY" == failure && "$PUBLISH" == success ]]; then
+              cd_status=FAIL
+              reason='Pages 已发布，但后续线上验证或证据步骤失败；线上状态已变化，请核对部署历史'
+            elif [[ "$DEPLOY" == failure ]]; then
+              cd_status=FAIL
+              if [[ "$STAGING" == failure ]]; then
+                reason='站点组装或制品校验失败'
+              elif [[ "$BROWSER_SETUP" == failure ]]; then
+                reason='Chromium 冒烟环境准备失败'
+              elif [[ "$PUBLISH" == failure ]]; then
+                reason='GitHub Pages 部署失败'
+              elif [[ "$LIVE_IDENTITY" == failure ]]; then
+                reason='线上部署身份或关键资源哈希未通过'
+              elif [[ "$LIVE_SMOKE" == failure ]]; then
+                reason='移动浏览器游戏验收失败'
+              elif [[ "$EVIDENCE" == failure ]]; then
+                reason='线上浏览器证据归档失败'
+              else
+                reason='部署准备或环境门禁失败，详见运行日志'
+              fi
+            elif [[ "$DEPLOY" == skipped ]]; then
+              cd_status=BLOCKED
+              reason='部署任务被环境或调度门禁阻止'
+            elif [[ "$DEPLOY" == cancelled || "$DEPLOY" == timed_out ]]; then
+              cd_status=BLOCKED
+              reason='发布任务被取消或超时，线上状态未确认，请核对部署历史'
+            fi
+          elif [[ "$GATE" == cancelled || "$GATE" == timed_out ]]; then
+            cd_status=BLOCKED
+            reason='发布门禁被取消或超时，线上状态未确认，请核对部署历史'
+          elif [[ "$TRIGGER" == failure ]]; then
+            cd_status=BLOCKED
+            reason='自动发布事件未由已授权的 GitHub App 发送'
+          elif [[ "$CREDENTIALS" == failure || "$APP_TOKEN" == failure ]]; then
+            cd_status=BLOCKED
+            reason='跨仓 App 凭据缺失、无效或无 Web 仓库读取权限'
+          elif [[ "$RELEASE_ORDER" == failure ]]; then
+            ci_status=PASS
+            cd_status=BLOCKED
+            reason='自动发布无法确认继承当前线上版本，详见门禁日志'
+          elif [[ "$GATE" == failure ]]; then
+            ci_status='NOT VERIFIED'
+            cd_status=BLOCKED
+            reason='Web SHA 或 CI 运行未通过发布门禁，详见运行日志'
+          elif [[ "$GATE" == skipped ]]; then
+            cd_status=BLOCKED
+            reason='正式部署仅允许从 Pages main 发起'
+          fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          history_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/deployments"
+          # Invalid dispatch input is excluded from the receipt and Markdown summary.
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || SHA=''
+          [[ "$CI_RUN" =~ ^[0-9]+$ ]] || CI_RUN=''
+          [[ "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$ ]] || VERSION=''
+          [[ "$REQUEST_ID" =~ ^[0-9]+-[0-9]+$ ]] || REQUEST_ID=''
+          jq -n --arg sha "$SHA" --arg ci_run "$CI_RUN" --arg ci_status "$ci_status" \
+            --arg version "$VERSION" --arg request "$REQUEST_ID" \
+            --arg cd_status "$cd_status" --arg reason "$reason" --arg run "$GITHUB_RUN_ID" \
+            --arg attempt "$GITHUB_RUN_ATTEMPT" --arg run_url "$run_url" --arg history "$history_url" \
+            --arg site_sha "$SITE_SHA" --arg artifact_id "$ARTIFACT_ID" --arg artifact_sha "$ARTIFACT_SHA" --argjson elapsed "$elapsed" \
+            --argjson previous "${PREVIOUS:-null}" --arg publish "$PUBLISH" --arg identity "$LIVE_IDENTITY" \
+            --arg smoke "$LIVE_SMOKE" --arg evidence "$EVIDENCE" \
+            --arg already_verified "$ALREADY_VERIFIED" --arg force_redeploy "$FORCE_REDEPLOY" '
+            def nullable: if . == "" then null else . end;
+            {schema_version:1,channel:"GitHub Pages",url:"https://oreki.net",
+             version:($version|nullable),request_id:($request|nullable),web_sha:($sha|nullable),web_ci_run_id:($ci_run|nullable),ci_status:$ci_status,
+             cd_status:$cd_status,failure_reason:($reason|nullable),pages_run_id:$run,pages_run_attempt:$attempt,
+             run_url:$run_url,deploy_elapsed_seconds:$elapsed,site_manifest_sha256:($site_sha|nullable),
+             pages_artifact_id:($artifact_id|nullable),pages_artifact_tar_sha256:($artifact_sha|nullable),
+             steps:{publish:($publish|nullable),identity:($identity|nullable),
+             browser:($smoke|nullable),evidence:($evidence|nullable)},
+             idempotency:{reused_verified_receipt:($already_verified == "true"),
+             force_redeploy:($force_redeploy == "true")},
+             recovery:{observed_previous:$previous,deployment_history_url:$history}}
+          ' > pages-delivery-receipt.json
+          {
+            echo '### Pages CD 交付回执'
+            echo "- CI $ci_status · CD $cd_status"
+            echo "- Web 源码 ${SHA:-未知} · CI 运行 ${CI_RUN:-未知}"
+            echo "- [Pages 运行]($run_url) · [部署历史与恢复入口]($history_url)"
+            if [[ -n "$reason" ]]; then echo "- 原因 $reason"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: 上传机器可读交付回执
+        uses: actions/upload-artifact@v7
+        with:
+          name: pages-delivery-receipt-${{ github.run_attempt }}
+          path: pages-delivery-receipt.json
+          if-no-files-found: error
+          retention-days: 30

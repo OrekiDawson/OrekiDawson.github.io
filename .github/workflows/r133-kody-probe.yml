@@ -3,16 +3,43 @@ name: R133 Kody Gate 隔离验证
   push:
     branches: [r133/kody-probe-pages]
 permissions:
+  checks: write
   contents: read
+  issues: read
+  pull-requests: read
+concurrency:
+  group: kody-review-gate
+  cancel-in-progress: false
 jobs:
-  test:
+  test-and-reconcile:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: 测试正式候选
+      - name: 验证候选与契约
         run: |
+          set -euo pipefail
+          printf '%s  %s\n' d780522e18c894450991c256164ca30e9954ef89dc2942071456f532887373b5 .github/scripts/kody-review-gate.sh | sha256sum --check --status
           bash -n .github/scripts/kody-review-gate.sh
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/tests -p 'test_kody_review_gate.py' -v
+      - name: 使用真实回执重算 Gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: 4922714a6d4360048f0b345b2a474e0ed185f11d
+          WEB_SHA: b9da020ebb0c0af484fdb7411d3eab87c7551066
+          WEB_HASH: f29ceb9761ecf88edb965f55b80fe8c8b88d39c330084a5a97f0ec136134413f
+        shell: bash
+        run: |
+          set -euo pipefail
+          current="$(gh api "repos/$GITHUB_REPOSITORY/pulls/41" --jq .head.sha)"
+          [[ "$current" == "$EXPECTED_SHA" ]] || { echo 'PR HEAD changed'; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/commits/$current/check-runs?check_name=Kody%20Code%20Review&per_page=100" |
+            jq -e '[.check_runs[] | select(.app.slug == "kody-ai" and .app.id == 413034 and .head_sha == env.EXPECTED_SHA)] | sort_by(.id) | last | .status == "completed" and .conclusion == "success"' >/dev/null
+          checker="$RUNNER_TEMP/check_kody_review.sh"
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/OrekiDawson/AD-Oreki-Edition-Web/contents/scripts/check_kody_review.sh?ref=$WEB_SHA" > "$checker"
+          printf '%s  %s\n' "$WEB_HASH" "$checker" | sha256sum --check --status
+          [[ "$(wc -c < "$checker")" -eq 4906 ]]
+          bash .github/scripts/kody-review-gate.sh "$checker"

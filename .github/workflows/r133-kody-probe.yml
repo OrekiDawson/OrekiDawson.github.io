@@ -40,3 +40,13 @@ jobs:
           printf '%s\n' "$summary"
           [[ "$summary" == 'PR HEAD 已变化、存在未解决线程或变更请求，或无法读取审查状态' ]]
           echo 'PASS: real unresolved review state refused; no check was written'
+      - name: 以真实 GitHub 数据验证 API 适配器（只读）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKER_PATH: ${{ runner.temp }}/check_kody_review.sh
+          EXPECTED_SHA: 6cb8e7bae5a32a09a551401b4e15aa3f934173f5
+        run: |
+          set -euo pipefail
+          result="$(python3 .github/kody-probe/github_adapter.py --dry-run)"
+          printf '%s\n' "$result"
+          jq -e --arg sha "$EXPECTED_SHA" '.outcomes[$sha] == "failure"' <<< "$result" >/dev/null

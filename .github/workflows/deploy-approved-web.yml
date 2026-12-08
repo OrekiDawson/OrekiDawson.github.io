@@ -340,6 +340,13 @@ jobs:
           repositories: AD-Oreki-Edition-Web
           permission-actions: read
           permission-contents: read
+      - name: 独立核验 Web 合并内容与 Kody 审查
+        env:
+          GH_TOKEN: ${{ steps.core_web_token.outputs.token || github.token }}
+          SHA: ${{ needs.gate.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          python3 pages-source/.github/scripts/verify_web_review.py --source web-source --sha "$SHA"
       - name: 组装站点，不修改 Pages main
         id: stage
         env:

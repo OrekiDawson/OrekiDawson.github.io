@@ -304,6 +304,14 @@ jobs:
           path: web-source
           fetch-depth: 0
           persist-credentials: false
+      - name: 独立核验五项游戏验收与部署源码
+        env:
+          SHA: ${{ needs.gate.outputs.source_sha }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 pages-source/.github/scripts/verify_web_acceptance.py \
+            --source web-source --sha "$SHA" --version "$VERSION"
       - name: 检查共享核心制品读取凭据
         id: core_credentials
         env:

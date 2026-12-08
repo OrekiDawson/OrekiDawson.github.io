@@ -147,6 +147,8 @@ jobs:
           PY
       - name: Pages CD idempotency contract tests
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_pages_deploy_idempotency.py' -v
+      - name: 已批准 WASM 制品验证测试
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/tests -p 'test_stage_approved_wasm.py' -v
       - name: Kody Review Gate contract tests
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/tests -p 'test_kody_review_gate.py' -v
       - name: 缓存锁定版本 actionlint

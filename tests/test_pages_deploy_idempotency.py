@@ -97,6 +97,17 @@ class PagesDeployIdempotencyTests(unittest.TestCase):
             live_identity,
         )
 
+    def test_wasm_candidate_is_tested_after_assembly_and_before_publish(self):
+        staged = TEXT.index("id: staged_wasm_smoke")
+        published = TEXT.index("id: publish\n")
+        self.assertLess(TEXT.index("id: stage\n"), staged)
+        self.assertLess(staged, published)
+        self.assertIn("if: steps.stage.outputs.core_wasm_sha != ''", TEXT[staged:published])
+        self.assertIn("await inspectWasmHosting(", TEXT[staged:published])
+        publish_step = TEXT[published:].split("\n      - name:", 1)[0]
+        self.assertNotIn("always()", publish_step)
+        self.assertIn("staged_wasm:($staged_wasm|nullable)", TEXT)
+
 
 if __name__ == "__main__":
     unittest.main()

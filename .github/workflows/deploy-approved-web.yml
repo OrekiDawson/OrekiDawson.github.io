@@ -277,6 +277,7 @@ jobs:
       site_sha256: ${{ steps.stage.outputs.sha256 }}
       staging: ${{ steps.stage.outcome }}
       browser_setup: ${{ steps.install_browser.outcome }}
+      staged_wasm_smoke: ${{ steps.staged_wasm_smoke.outcome }}
       publish: ${{ steps.publish.outcome }}
       live_identity: ${{ steps.live_identity.outcome }}
       live_smoke: ${{ steps.live_smoke.outcome }}
@@ -439,6 +440,47 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npx playwright install --with-deps chromium
+      - name: 发布前验证组装站点的 WASM 游戏入口
+        id: staged_wasm_smoke
+        if: steps.stage.outputs.core_wasm_sha != ''
+        timeout-minutes: 4
+        working-directory: web-source
+        env:
+          WASM_SHA: ${{ steps.stage.outputs.core_wasm_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          address="$RUNNER_TEMP/oreki-pages-preview-port"
+          python3 -u -c '
+          import functools, http.server
+          handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory="../_site")
+          with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+              print(server.server_port, flush=True)
+              server.serve_forever()
+          ' > "$address" 2>"$RUNNER_TEMP/oreki-pages-preview-http.log" &
+          preview_pid=$!
+          trap 'kill "$preview_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 20); do
+            if [[ -s "$address" ]]; then break; fi
+            if ! kill -0 "$preview_pid" 2>/dev/null; then exit 1; fi
+            sleep 1
+          done
+          port="$(cat "$address")"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          export WASM_URL="http://127.0.0.1:$port/?oreki-hosting-clock=wasm"
+          node --input-type=module <<'JS'
+          import { chromium, devices } from '@playwright/test';
+          import { inspectWasmHosting } from '../pages-source/.github/scripts/pages-wasm-smoke.mjs';
+          const browser = await chromium.launch({ headless: true });
+          try {
+            await inspectWasmHosting(browser, devices['Pixel 7'], {
+              url: process.env.WASM_URL, expectedDigest: process.env.WASM_SHA,
+              screenshot: 'pages-staged-wasm.png',
+            });
+          } finally {
+            await browser.close();
+          }
+          JS
       - name: 记录当前线上版本的恢复入口
         id: previous
         env:
@@ -519,11 +561,10 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import { chromium, devices } from '@playwright/test';
+          import { inspectWasmHosting } from '../pages-source/.github/scripts/pages-wasm-smoke.mjs';
           const browser = await chromium.launch({ headless: true });
           let context;
           let page;
-          let wasmContext;
-          let wasmPage;
           try {
             context = await browser.newContext({ ...devices['Pixel 7'] });
             page = await context.newPage();
@@ -567,44 +608,18 @@ jobs:
                 ', expectedConsoleErrors=' + expectedConsoleErrors.join(' | '));
             }
             if (process.env.WASM_SHA) {
-              wasmContext = await browser.newContext({ ...devices['Pixel 7'] });
-              wasmPage = await wasmContext.newPage();
-              const wasmErrors = [];
-              wasmPage.on('pageerror', error => wasmErrors.push(String(error)));
-              wasmPage.on('console', message => {
-                if (message.type() !== 'error') return;
-                const text = message.text();
-                if (!(text.includes('googletagmanager.com/gtag/js') && text.includes('Content Security Policy'))) {
-                  wasmErrors.push(text);
-                }
+              await inspectWasmHosting(browser, devices['Pixel 7'], {
+                url: url + '&oreki-hosting-clock=wasm', expectedDigest: process.env.WASM_SHA,
+                screenshot: 'pages-live-wasm.png',
               });
-              const wasmResponse = await wasmPage.goto(url + '&oreki-hosting-clock=wasm',
-                { waitUntil: 'domcontentloaded', timeout: 60000 });
-              if (!wasmResponse || wasmResponse.status() !== 200) throw new Error('线上 WASM 实验入口不可访问');
-              await wasmPage.waitForSelector('#ui', { state: 'visible', timeout: 60000 });
-              await wasmPage.locator('#loading').waitFor({ state: 'hidden', timeout: 60000 });
-              await wasmPage.waitForFunction(() => globalThis.OrekiSmartExecutor?.debugState().hosting.backend === 'wasm'
-                && globalThis.OrekiSmartExecutor.debugState().hosting.tick >= 1, null, { timeout: 30000 });
-              await wasmPage.waitForFunction(() => globalThis.Currency?.antimatter?.value &&
-                typeof globalThis.Currency.antimatter.value.gt === 'function', null, { timeout: 30000 });
-              const wasmBefore = await wasmPage.evaluate(() => globalThis.Currency.antimatter.value.toString());
-              await wasmPage.waitForFunction(previous => globalThis.Currency.antimatter.value.gt(new globalThis.Decimal(previous)),
-                wasmBefore, { timeout: 30000 });
-              await wasmPage.locator('#ui button').first().click({ timeout: 10000 });
-              if (wasmErrors.length) throw new Error('线上 WASM 浏览器错误: ' + wasmErrors.join(' | '));
-              await wasmPage.screenshot({ path: 'pages-live-wasm.png', fullPage: false });
               console.log('PASS：线上独立新档实际加载并运行已验证 WASM 托管节拍');
-              await wasmContext.close();
-              wasmContext = undefined;
             }
             console.log('PASS：线上 oreki.net 已渲染，部署身份匹配，AM Tick 增长且导航交互成功；已记录预期 CSP 阻断 ' + expectedConsoleErrors.length + ' 条');
           } catch (error) {
             await page?.screenshot({ path: 'pages-live-smoke-failure.png', fullPage: false }).catch(() => {});
-            await wasmPage?.screenshot({ path: 'pages-live-wasm-failure.png', fullPage: false }).catch(() => {});
             throw error;
           } finally {
             await context?.tracing.stop({ path: 'pages-live-smoke-trace.zip' }).catch(() => {});
-            await wasmContext?.close().catch(() => {});
             await browser.close();
           }
           JS
@@ -617,6 +632,7 @@ jobs:
           path: |
             web-source/pages-live-smoke.png
             web-source/pages-live-wasm.png
+            web-source/pages-staged-wasm.png
           if-no-files-found: error
           retention-days: 7
       - name: 上传部署失败时的线上冒烟证据
@@ -628,6 +644,8 @@ jobs:
             web-source/pages-live-smoke.png
             web-source/pages-live-smoke-failure.png
             web-source/pages-live-wasm-failure.png
+            web-source/pages-staged-wasm-failure.png
+            ${{ runner.temp }}/oreki-pages-preview-http.log
             web-source/pages-live-smoke-trace.zip
           if-no-files-found: ignore
           retention-days: 7
@@ -655,6 +673,7 @@ jobs:
           DEPLOY: ${{ needs.deploy.result }}
           STAGING: ${{ needs.deploy.outputs.staging }}
           BROWSER_SETUP: ${{ needs.deploy.outputs.browser_setup }}
+          STAGED_WASM_SMOKE: ${{ needs.deploy.outputs.staged_wasm_smoke }}
           PUBLISH: ${{ needs.deploy.outputs.publish }}
           LIVE_IDENTITY: ${{ needs.deploy.outputs.live_identity }}
           LIVE_SMOKE: ${{ needs.deploy.outputs.live_smoke }}
@@ -692,6 +711,8 @@ jobs:
                 reason='站点组装或制品校验失败'
               elif [[ "$BROWSER_SETUP" == failure ]]; then
                 reason='Chromium 冒烟环境准备失败'
+              elif [[ "$STAGED_WASM_SMOKE" == failure ]]; then
+                reason='发布前组装站点的 WASM 浏览器验证失败'
               elif [[ "$PUBLISH" == failure ]]; then
                 reason='GitHub Pages 部署失败'
               elif [[ "$LIVE_IDENTITY" == failure ]]; then
@@ -744,7 +765,7 @@ jobs:
             --arg attempt "$GITHUB_RUN_ATTEMPT" --arg run_url "$run_url" --arg history "$history_url" \
             --arg site_sha "$SITE_SHA" --arg artifact_id "$ARTIFACT_ID" --arg artifact_sha "$ARTIFACT_SHA" --argjson elapsed "$elapsed" \
             --argjson previous "${PREVIOUS:-null}" --arg publish "$PUBLISH" --arg identity "$LIVE_IDENTITY" \
-            --arg smoke "$LIVE_SMOKE" --arg evidence "$EVIDENCE" \
+            --arg smoke "$LIVE_SMOKE" --arg staged_wasm "$STAGED_WASM_SMOKE" --arg evidence "$EVIDENCE" \
             --arg already_verified "$ALREADY_VERIFIED" --arg force_redeploy "$FORCE_REDEPLOY" '
             def nullable: if . == "" then null else . end;
             {schema_version:1,channel:"GitHub Pages",url:"https://oreki.net",
@@ -752,7 +773,7 @@ jobs:
              cd_status:$cd_status,failure_reason:($reason|nullable),pages_run_id:$run,pages_run_attempt:$attempt,
              run_url:$run_url,deploy_elapsed_seconds:$elapsed,site_manifest_sha256:($site_sha|nullable),
              pages_artifact_id:($artifact_id|nullable),pages_artifact_tar_sha256:($artifact_sha|nullable),
-             steps:{publish:($publish|nullable),identity:($identity|nullable),
+             steps:{publish:($publish|nullable),identity:($identity|nullable),staged_wasm:($staged_wasm|nullable),
              browser:($smoke|nullable),evidence:($evidence|nullable)},
              idempotency:{reused_verified_receipt:($already_verified == "true"),
              force_redeploy:($force_redeploy == "true")},

@@ -33,14 +33,14 @@ class PagesDeployIdempotencyTests(unittest.TestCase):
         receipt_filter = TEXT.split('--arg site "$live_site" \'\n', 1)[1].split("\n          '", 1)[0]
         arguments = ["--arg", "sha", "source", "--arg", "ci", "12",
                      "--arg", "run", "34", "--arg", "attempt", "2",
-                     "--arg", "site", "manifest"]
+                     "--arg", "site", "manifest", "--arg", "live_version", "1.2.3"]
         receipt = {"web_sha": "source", "web_ci_run_id": "12", "pages_run_id": "34",
                    "pages_run_attempt": "2", "site_manifest_sha256": "manifest"}
-        for attempt, expected in [("2", 0), (2, 0), ("3", 1)]:
-            with self.subTest(attempt=attempt):
+        for attempt, version, expected in [("2", "1.2.3", 0), (2, "1.2.3", 0), ("3", "1.2.3", 1), ("2", "1.2.4", 1)]:
+            with self.subTest(attempt=attempt, version=version):
                 result = subprocess.run(
                     ["jq", "-e", *arguments, receipt_filter],
-                    input=json.dumps({**receipt, "pages_run_attempt": attempt}),
+                    input=json.dumps({**receipt, "pages_run_attempt": attempt, "version": version}),
                     text=True, capture_output=True, check=False,
                 )
                 self.assertEqual(result.returncode, expected, result.stderr)

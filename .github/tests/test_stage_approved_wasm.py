@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,7 +14,8 @@ import zipfile
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/stage_approved_wasm.py"
 spec = importlib.util.spec_from_file_location("stage_approved_wasm", SCRIPT)
 stage_wasm = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(stage_wasm)
+with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+    spec.loader.exec_module(stage_wasm)
 
 
 class StageApprovedWasmTest(unittest.TestCase):
@@ -27,13 +29,14 @@ class StageApprovedWasmTest(unittest.TestCase):
         (self.site / "public").mkdir(parents=True)
         for name, content in {
             "src/main.js": "const mode = 'oreki-hosting-clock';\n",
+            "VERSION": "1.2.3\n",
             "src/core/oreki-hosting-clock-wasm.js": "export {};\n",
             "crates/oreki-core/Cargo.toml": "[package]\nname = 'oreki-core'\n",
             ".github/workflows/oreki-core-ci.yml": "trusted workflow fixture\n",
         }.items():
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            path.write_text(content, encoding="utf-8", newline="\n")
         self.git("init", "-q")
         self.git("add", ".")
         self.git("commit", "-qm", "fixture")
@@ -48,7 +51,7 @@ class StageApprovedWasmTest(unittest.TestCase):
         self.attempt = 2
         self.wasm = b"\x00asm\x01\x00\x00\x00"
         self.digest = hashlib.sha256(self.wasm).hexdigest()
-        self.manifest = {"source_sha": self.sha, "wasm_sha256": self.digest, "run_id": self.run_id,
+        self.manifest = {"source_sha": self.sha, "wasm_sha256": self.digest, "mod_version": "1.2.3", "run_id": self.run_id,
                          "run_attempt": self.attempt, "rust_toolchain": "1.92.0", "target": "wasm32-unknown-unknown"}
         self.run = {"id": self.run_id, "run_attempt": self.attempt, "head_sha": self.sha,
                     "head_branch": "main", "event": "push", "path": stage_wasm.WORKFLOW,
@@ -153,6 +156,11 @@ class StageApprovedWasmTest(unittest.TestCase):
             self.invoke(self.archive({**self.manifest, "wasm_sha256": "0" * 64}))
         with self.assertRaises(ValueError):
             self.invoke(self.archive(name="../oreki-core.wasm"))
+        self.assertFalse((self.site / "public/oreki-core.wasm").exists())
+
+    def test_wrong_release_version_cannot_stage_successful_artifact(self):
+        with self.assertRaisesRegex(ValueError, "WASM 制品身份"):
+            self.invoke(self.archive({**self.manifest, "mod_version": "1.2.4"}))
         self.assertFalse((self.site / "public/oreki-core.wasm").exists())
 
     def test_existing_asset_and_dirty_source_are_not_overwritten(self):

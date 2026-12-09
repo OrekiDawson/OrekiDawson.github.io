@@ -19,6 +19,7 @@ class VerifyWebAcceptanceTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.git("init", "-q")
         self.write("index.html", "game\n")
+        (self.root / "VERSION").write_bytes(b"1.2.3\n")
         self.write("crates/oreki-core/src/lib.rs", "core\n")
         self.git("add", ".")
         self.git("commit", "-qm", "tested")
@@ -66,6 +67,21 @@ class VerifyWebAcceptanceTest(unittest.TestCase):
         sha = self.commit_receipt()
         with self.assertRaisesRegex(ValueError, "pacing"):
             approval.verify(self.root, sha)
+
+    def test_receipt_cannot_use_a_version_other_than_candidate(self):
+        self.receipt["mod_version"] = "1.2.4"
+        sha = self.commit_receipt()
+        with self.assertRaisesRegex(ValueError, "与候选 VERSION 不一致"):
+            approval.verify(self.root, sha, "1.2.4")
+
+    def test_new_version_cannot_reuse_old_acceptance(self):
+        (self.root / "VERSION").write_bytes(b"1.2.4\n")
+        self.git("add", "VERSION")
+        self.git("commit", "-qm", "new version")
+        self.receipt["mod_version"] = "1.2.4"
+        sha = self.commit_receipt()
+        with self.assertRaisesRegex(ValueError, "候选部署内容"):
+            approval.verify(self.root, sha, "1.2.4")
 
     def test_changed_rust_and_packaging_inputs_are_blocked(self):
         self.commit_receipt()

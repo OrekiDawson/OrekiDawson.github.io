@@ -15,19 +15,22 @@ import subprocess
 import tempfile
 import zipfile
 
+from verify_web_acceptance import source_version
+
 
 REPOSITORY = "OrekiDawson/AD-Oreki-Edition-Web"
 REPOSITORY_ID = 1437323812
 WORKFLOW = ".github/workflows/oreki-core-ci.yml"
-APPROVED_WORKFLOW_SHA256 = "e654fb30bafb654fe23c05a4cdfba3a51ab323ebeedd23a06579eb44fac9fb99"
+APPROVED_WORKFLOW_SHA256 = "c1b0841ceceab1fc1c50949cf5875d25dd8bf1deef454ce66c94565b38df73b1"
 JOB = "原生与 WASM 托管节拍验证"
 MAX_ARCHIVE_BYTES = 4 * 1024 * 1024
 MAX_WASM_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024
 # 必须覆盖 Web 共享核心 CI 的全部路径；非这些输入的变更可复用同一祖先版本的有效 CI。
 CORE_INPUTS = (
-    "crates/oreki-core", "src", "index.html", "modules", "public", "LICENSE", "MOD-LICENSE",
-    "NOTICE.md", "src-tauri/tauri.conf.json", "scripts/prepare_tauri_assets.py",
+    "VERSION", "crates/oreki-core", "src", "index.html", "modules", "public", "LICENSE", "MOD-LICENSE",
+    "NOTICE.md", "src-tauri/tauri.conf.json", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock",
+    "scripts/check_mod_version.py", "scripts/tests/test_mod_version.py", "scripts/prepare_tauri_assets.py",
     "scripts/tests/test_prepare_tauri_assets.py", "scripts/test-hosting-clock-wasm-parity.mjs",
     "scripts/test-hosting-clock-wasm-adapter.mjs", "scripts/hosting-clock-playwright.config.mjs",
     "scripts/tests/hosting-clock-browser.spec.mjs", "package.json", "package-lock.json", "serve.mjs",
@@ -74,7 +77,7 @@ def same_core_inputs(source: Path, tested_sha: str, requested_sha: str) -> bool:
     return True
 
 
-def read_artifact(archive: bytes, sha: str, run_id: int, attempt: int) -> tuple[bytes, dict]:
+def read_artifact(archive: bytes, sha: str, run_id: int, attempt: int, version: str) -> tuple[bytes, dict]:
     if len(archive) > MAX_ARCHIVE_BYTES:
         raise ValueError("WASM 制品压缩包过大")
     with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
@@ -89,7 +92,7 @@ def read_artifact(archive: bytes, sha: str, run_id: int, attempt: int) -> tuple[
         wasm = bundle.read("oreki-core.wasm")
         manifest = json.loads(bundle.read("manifest.json"))
     digest = hashlib.sha256(wasm).hexdigest()
-    expected = {"source_sha": sha, "wasm_sha256": digest, "run_id": run_id,
+    expected = {"source_sha": sha, "wasm_sha256": digest, "mod_version": version, "run_id": run_id,
                 "run_attempt": attempt, "rust_toolchain": "1.92.0", "target": "wasm32-unknown-unknown"}
     if manifest != expected or type(manifest.get("run_id")) is not int or type(manifest.get("run_attempt")) is not int:
         raise ValueError("WASM 制品身份或摘要与已验证的 CI 运行不一致")
@@ -110,6 +113,7 @@ def stage(source: Path, site: Path, sha: str) -> dict:
                 "core_ci_source_sha": None}
     if core.is_symlink() or not core.is_file() or adapter.is_symlink() or not adapter.is_file():
         raise ValueError("共享核心或适配器缺失，或是符号链接")
+    version = source_version(source, sha, required=True)
     workflow = source / WORKFLOW
     if (workflow.is_symlink() or not workflow.is_file()
             or hashlib.sha256(workflow.read_bytes()).hexdigest() != APPROVED_WORKFLOW_SHA256):
@@ -148,7 +152,9 @@ def stage(source: Path, site: Path, sha: str) -> dict:
             or identity.get("head_branch") != "main" or identity.get("repository_id") != REPOSITORY_ID
             or identity.get("head_repository_id") != REPOSITORY_ID):
         raise ValueError("共享核心 CI 制品已过期、过大或身份不符")
-    wasm, manifest = read_artifact(gh_api(f"{prefix}/actions/artifacts/{artifact_id}/zip"), tested_sha, run_id, attempt)
+    wasm, manifest = read_artifact(
+        gh_api(f"{prefix}/actions/artifacts/{artifact_id}/zip"), tested_sha, run_id, attempt, version,
+    )
     public = site / "public"
     if public.is_symlink() or not public.is_dir():
         raise ValueError("Pages public 目录缺失或不安全")

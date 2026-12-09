@@ -40,7 +40,7 @@ jobs:
     outputs:
       source_sha: ${{ steps.verify.outputs.sha }}
       ci_run_id: ${{ steps.verify.outputs.ci_run_id }}
-      version: ${{ steps.verify.outputs.version }}
+      version: ${{ steps.release_order.outputs.version || steps.verify.outputs.version }}
       trigger: ${{ steps.authorize.outcome }}
       credentials: ${{ steps.credentials.outcome }}
       app_token: ${{ steps.web_token.outcome }}
@@ -220,12 +220,14 @@ jobs:
           }
           live_ci="$(jq -r '.web_ci_run_id' <<< "$live")"
           live_site="$(jq -r '.site_manifest_sha256' <<< "$live")"
+          live_version="$(jq -er 'if .mod_version == null then "" else
+            (.mod_version | strings | select(test("^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$"))) end' <<< "$live")"
           jq -e --arg sha "$live_sha" --arg ci "$live_ci" \
             --arg run "$live_run" --arg attempt "$live_attempt" \
-            --arg site "$live_site" '
+            --arg live_version "$live_version" --arg site "$live_site" '
             .web_sha == $sha and (.web_ci_run_id | tostring) == $ci and
             (.pages_run_id | tostring) == $run and (.pages_run_attempt | tostring) == $attempt and
-            .site_manifest_sha256 == $site
+            .site_manifest_sha256 == $site and (.version // "") == $live_version
           ' "$receipt" >/dev/null || {
             echo '::error::BLOCKED：线上 deployment.json 与精确 Pages 回执不一致'
             exit 1
@@ -242,6 +244,7 @@ jobs:
               exit 1
             }
             echo 'already_verified=true' >> "$GITHUB_OUTPUT"
+            printf 'version=%s\n' "$live_version" >> "$GITHUB_OUTPUT"
             echo '::notice::同 SHA 的线上成功部署可复用；强制恢复须显式 force_redeploy'
             exit 0
           fi
@@ -268,6 +271,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
+      version: ${{ steps.acceptance.outputs.version }}
       artifact_id: ${{ steps.site_artifact.outputs.artifact_id }}
       artifact_sha256: ${{ steps.artifact_hash.outputs.sha256 }}
       site_sha256: ${{ steps.stage.outputs.sha256 }}
@@ -305,13 +309,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: 独立核验五项游戏验收与部署源码
+        id: acceptance
         env:
           SHA: ${{ needs.gate.outputs.source_sha }}
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
           python3 pages-source/.github/scripts/verify_web_acceptance.py \
-            --source web-source --sha "$SHA" --version "$VERSION"
+            --source web-source --sha "$SHA" --version "$VERSION" --github-output "$GITHUB_OUTPUT"
       - name: 检查共享核心制品读取凭据
         id: core_credentials
         env:
@@ -352,7 +357,7 @@ jobs:
         env:
           SHA: ${{ needs.gate.outputs.source_sha }}
           CI_RUN: ${{ needs.gate.outputs.ci_run_id }}
-          VERSION: ${{ needs.gate.outputs.version }}
+          VERSION: ${{ steps.acceptance.outputs.version }}
           GH_TOKEN: ${{ steps.core_web_token.outputs.token || github.token }}
         shell: bash
         run: |
@@ -467,7 +472,7 @@ jobs:
           SHA: ${{ needs.gate.outputs.source_sha }}
           CI_RUN: ${{ needs.gate.outputs.ci_run_id }}
           SITE_SHA: ${{ steps.stage.outputs.sha256 }}
-          VERSION: ${{ needs.gate.outputs.version }}
+          VERSION: ${{ steps.acceptance.outputs.version }}
           WASM_SHA: ${{ steps.stage.outputs.core_wasm_sha }}
           CORE_RUN: ${{ steps.stage.outputs.core_ci_run }}
           CORE_ATTEMPT: ${{ steps.stage.outputs.core_ci_attempt }}
@@ -638,7 +643,7 @@ jobs:
         env:
           SHA: ${{ needs.gate.outputs.source_sha || inputs.approved_sha || github.event.client_payload.approved_sha }}
           CI_RUN: ${{ needs.gate.outputs.ci_run_id || inputs.web_ci_run_id || github.event.client_payload.web_ci_run_id }}
-          VERSION: ${{ needs.gate.outputs.version }}
+          VERSION: ${{ needs.deploy.outputs.version || needs.gate.outputs.version }}
           REQUEST_ID: ${{ github.event.client_payload.request_id }}
           GATE: ${{ needs.gate.result }}
           TRIGGER: ${{ needs.gate.outputs.trigger }}

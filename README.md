@@ -2,6 +2,8 @@
 
 本仓库是 <https://oreki.net> 使用的 Web 静态部署仓库。它只保存可直接部署的站点文件，不是游戏功能开发入口，也不维护第二套游戏逻辑。
 
+如果你是来找我维护的项目，可以先看[我的开发者主页](https://github.com/OrekiDawson)。游戏入口：[在线游玩](https://oreki.net/) · [中文 Wiki](https://wiki.oreki.net/) · [Android 下载说明](https://wiki.oreki.net/player/download-and-version/android)。
+
 > 本仓库只保存 Web 游戏的线上部署副本。开发与验证应在 [Web 源码仓库](https://github.com/OrekiDawson/AD-Oreki-Edition-Web) 完成，不能直接修改本仓游戏代码作为功能交付。
 
 **[中文目录说明与命名约定](docs/目录与中文命名约定.md)** · [历史暂停记录](archive/项目暂停记录.md)（仅供追溯）

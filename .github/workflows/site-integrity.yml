@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: 校验仓内适用规则快照哈希（不证明时效）
+        run: python3 .governance/verify.py
       - name: 检查自定义域名和已知站点入口
         run: |
           set -euo pipefail

@@ -4,7 +4,7 @@
 
 [授权与跨仓继承细则](docs/Agent规则/01-总则与授权.md)
 ### 1.1 统一规则来源与继承
-用户级适用约束继承本地 [.governance/user-rules.md](.governance/user-rules.md) 固定版本及哈希；快照只读。AD 项目业务约束以 [主工程 AGENTS.md](https://github.com/OrekiDawson/AD-Oreki-Edition/blob/main/AGENTS.md) 及本仓专题细则为准，不把 AD 特有规则推广为账号全局规则。开始任务先核对当前授权、远端规则、HEAD、Owner 和任务；操作前阅读涉及的细则，不重复加载无关专题。最新用户授权、平台保护与安全门禁优先。
+用户级适用约束继承本地 [.governance/user-rules.md](.governance/user-rules.md) 固定版本及哈希；快照只读。AD 项目业务约束以 [主工程 AGENTS.md](https://github.com/OrekiDawson/AD-Oreki-Edition/blob/main/AGENTS.md) 及本仓专题细则为准，不把 AD 特有规则推广为账号全局规则。 本地快照仅用于执行，不替代用户指定的用户级唯一权威源；所有旧专题中 Workspace 的冲突优先条款仅限 AD 项目级规则，不能覆盖用户级规则。开始任务先核对当前授权、远端规则、HEAD、Owner 和任务；操作前阅读涉及的细则，不重复加载无关专题。最新用户授权、平台保护与安全门禁优先。
 
 - 六仓 OPEN PR 合计 ≤5（含 Draft/预留），先收口已有 PR，再开展新增任务；ChatGPT 直接授权 PR 的例外依 Workspace §4.1，不豁免其他门禁。游戏业务优先，不抢其他 Owner。
 - Lead 每三分钟真实汇报，Subagent 完成后及时接续安全独立任务。等待 CI/Kody 不等于全局停工；活跃会话按 Workspace 刷新规则和远端状态。

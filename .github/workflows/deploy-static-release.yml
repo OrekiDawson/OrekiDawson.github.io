@@ -91,18 +91,35 @@ jobs:
               and any(.steps[]; .name == "选定同一主线提交的不可变静态制品" and .conclusion == "success"))] |
               length == 1' >/dev/null
           approval_name="pages-dispatch-approval-$sender_attempt"
-          gh api --paginate --slurp "repos/$SOURCE_REPO/actions/runs/$sender_run/artifacts?per_page=100" |
-            jq -e --arg name "$approval_name" '
-              [.[].artifacts[] | select(.name == $name and .expired == false and
-                (.size_in_bytes | type == "number" and . > 0 and . <= 16384))] | length == 1
-            ' >/dev/null
-          gh run download "$sender_run" --repo "$SOURCE_REPO" --name "$approval_name" --dir "$RUNNER_TEMP/approval"
+          approval="$(gh api --paginate --slurp "repos/$SOURCE_REPO/actions/runs/$sender_run/artifacts?per_page=100" |
+            jq -ce --arg name "$approval_name" '
+              [.[].artifacts[] | select(.name == $name)] | select(length == 1) | .[0] |
+              select(.expired == false and (.size_in_bytes | type == "number" and . > 0 and . <= 16384) and
+                (.id | tostring | test("^[1-9][0-9]*$")) and (.digest | test("^sha256:[a-f0-9]{64}$")))
+            ')"
+          approval_id="$(jq -r .id <<< "$approval")"
+          approval_digest="$(jq -r .digest <<< "$approval")"
+          approval_zip="$RUNNER_TEMP/pages-dispatch-approval.zip"
+          gh api "repos/$SOURCE_REPO/actions/artifacts/$approval_id/zip" | head -c 16385 > "$approval_zip"
+          [[ "$(wc -c < "$approval_zip")" -le 16384 ]]
+          printf '%s  %s\n' "${approval_digest#sha256:}" "$approval_zip" | sha256sum --check --status
+          python - "$approval_zip" > "$RUNNER_TEMP/pages-dispatch-approval.json" <<'PY'
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as package:
+              entries = package.infolist()
+              if (len(entries) != 1 or entries[0].filename != "pages-dispatch-approval.json"
+                      or not 0 < entries[0].file_size <= 16384):
+                  sys.exit("Pages 派发批准不是预期的有界单文件归档")
+              sys.stdout.buffer.write(package.read(entries[0]))
+          PY
           jq -e --arg sha "$SHA" --arg ci "$CI_RUN" --arg build "$BUILD_RUN" \
             --arg artifact "$ARTIFACT_ID" --arg digest "$ARTIFACT_DIGEST" --arg version "$VERSION" \
             --arg request "$REQUEST" --arg key "$DELIVERY_KEY" '
               . == {source_sha:$sha,ci_run_id:$ci,build_run_id:$build,artifact_id:$artifact,
                 artifact_digest:$digest,mod_version:$version,request_id:$request,delivery_key:$key}
-            ' "$RUNNER_TEMP/approval/pages-dispatch-approval.json" >/dev/null
+            ' "$RUNNER_TEMP/pages-dispatch-approval.json" >/dev/null
           gh api --paginate --slurp --method GET "repos/$SOURCE_REPO/commits/$SHA/check-runs" \
             -f "check_name=Pages deployment request $ARTIFACT_ID" -f filter=all -F per_page=100 |
             jq -e --arg sha "$SHA" --arg request "$REQUEST" --arg name "Pages deployment request $ARTIFACT_ID" '

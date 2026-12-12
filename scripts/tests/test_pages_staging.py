@@ -120,6 +120,18 @@ class PagesStagingTests(unittest.TestCase):
                 self.assertEqual(validate_site(self.root), [])
                 asset.unlink()
 
+    def test_rcdata_does_not_change_the_document_base(self):
+        (self.root / "boot.js").touch()
+        for prefix in (
+            '<textarea><svg><g><p><base href="/game/"></textarea>',
+            '<title><base href="/game/"><script src="ignored.js"></script></title>',
+            '<svg><foreignObject><textarea/><base href="/game/"></textarea></foreignObject></svg>',
+        ):
+            with self.subTest(prefix=prefix):
+                (self.root / "index.html").write_text(prefix + '<script src="boot.js"></script>',
+                                                       encoding="utf-8")
+                self.assertEqual(validate_site(self.root), [])
+
     def test_missing_core_script_fails(self):
         (self.root / "src/main.js").unlink()
         self.assertTrue(validate_site(self.root))

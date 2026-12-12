@@ -21,6 +21,8 @@ FOREIGN_BREAKOUT_TAGS = frozenset("""
 
 
 class References(HTMLParser):
+    html_text_elements = {"textarea", "title"}
+
     def __init__(self):
         super().__init__()
         self.refs: list[str] = []
@@ -37,6 +39,10 @@ class References(HTMLParser):
         if tag in FOREIGN_BREAKOUT_TAGS or (tag == "font" and values.keys() & {"color", "face", "size"}):
             self.exit_foreign_content()
         namespace = self.namespaces[-1][1]
+        if namespace == "html" and tag in self.html_text_elements:
+            # RCDATA 内的实体内容对静态资源校验无效，只识别匹配的结束标签。
+            self.set_cdata_mode(tag)
+            return
         if namespace == "html" and tag in {"svg", "math"}:
             self.namespaces.append((tag, tag))
         elif namespace == "svg" and tag in {"foreignobject", "desc", "title"}:
@@ -66,8 +72,8 @@ class References(HTMLParser):
             self.namespaces.pop()
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        # HTML 模板不是空元素，开始标签末尾的斜线不会关闭模板。
-        if tag == "template" and self.namespaces[-1][1] == "html":
+        # HTML 非空模板和文本元素的自闭合标记会被浏览器忽略。
+        if (tag == "template" or tag in self.html_text_elements) and self.namespaces[-1][1] == "html":
             self.handle_starttag(tag, attrs)
         else:
             super().handle_startendtag(tag, attrs)

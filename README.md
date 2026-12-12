@@ -1,10 +1,10 @@
-# 反物质维度 · Oreki Edition（线上部署副本）
+# 反物质维度：极速版（线上部署副本）
 
-本仓库是 <https://oreki.net> 使用的 Web 静态部署仓库。它只保存可直接部署的站点文件，不是游戏功能开发入口，也不维护第二套游戏逻辑。
+本仓库是反物质维度：极速版（Antimatter Dimensions: Hyperfast，AD Hyperfast）的 Web 静态部署副本，部署到 <https://oreki.net>。本项目是基于 Antimatter Dimensions 的非官方 MOD。它只保存可直接部署的站点文件，不是游戏功能开发入口，也不维护第二套游戏逻辑。
 
 如果你是来找我维护的项目，可以先看[我的开发者主页](https://github.com/OrekiDawson)。游戏入口：[在线游玩](https://oreki.net/) · [中文 Wiki](https://wiki.oreki.net/) · [Android 下载说明](https://wiki.oreki.net/player/download-and-version/android)。
 
-> 本仓库只保存 Web 游戏的线上部署副本。开发与验证应在 [Web 源码仓库](https://github.com/OrekiDawson/AD-Oreki-Edition-Web) 完成，不能直接修改本仓游戏代码作为功能交付。
+> 本仓库只保存 Web 游戏的线上部署副本。开发与验证应在 [主工程](https://github.com/OrekiDawson/Antimatter-Dimensions-Hyperfast) 完成，不能直接修改本仓游戏代码作为功能交付。
 
 **[中文目录说明与命名约定](docs/目录与中文命名约定.md)** · [历史暂停记录](archive/项目暂停记录.md)（仅供追溯）
 
@@ -12,7 +12,7 @@
 
 ## 1. 仓库边界
 
-1. 游戏功能、教程、界面和测试修改只写入 Web 源码仓库（工作区 `Web/`，GitHub `OrekiDawson/AD-Oreki-Edition-Web`）。
+1. 游戏功能、教程、界面和测试修改只写入 主工程（`OrekiDawson/Antimatter-Dimensions-Hyperfast`）。
 2. 本仓库只接收经过检查的同步结果，不在这里直接实现或调试游戏功能。
 3. 本仓库的文件必须能够作为静态站点直接部署；不要加入个人路径、临时脚本、测试存档、内部日志或凭据。
 4. Android 源码、Android APK 和 Web 源码不属于本仓库的交付内容。
@@ -29,7 +29,7 @@ node serve.mjs 8080
 
 ## 3. 同步与部署
 
-1. 在 Web 源码仓库完成修改和定向测试。
+1. 在主工程完成修改和定向测试。
 2. 将经过检查的入口、模块、样式、图片、字体和其他静态资源同步到本仓库。
 3. 对比源码仓库与本仓库的文件清单，确认没有缺失或多余的部署文件。
 4. 检查 `index.html`、`src/`、`public/` 和模块依赖路径。
@@ -57,7 +57,7 @@ node serve.mjs 8080
 
 ## 6. 规则、许可证与安全
 
-- Web 规则入口：[Web AGENTS.md](https://github.com/OrekiDawson/AD-Oreki-Edition-Web/blob/main/AGENTS.md)
+- Web 规则入口：[主工程 AGENTS.md](https://github.com/OrekiDawson/Antimatter-Dimensions-Hyperfast/blob/main/AGENTS.md)
 - 当前部署规则：[AGENTS.md](AGENTS.md)
 - 上游来源：[NOTICE.md](NOTICE.md)
 - 许可证：[LICENSE](LICENSE) · [MOD-LICENSE](MOD-LICENSE)

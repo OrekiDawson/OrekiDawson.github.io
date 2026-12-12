@@ -1,0 +1,242 @@
+name: 部署主工程静态制品
+run-name: 静态交付 ${{ github.event.client_payload.delivery_key }} · ${{ github.event.client_payload.request_id }}
+
+on:
+  repository_dispatch:
+    types: [approved-static-deployment]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oreki-pages-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: 核对主工程门禁和精确制品
+    if: >-
+      github.repository_id == '1357167924' && github.ref == 'refs/heads/main' &&
+      vars.PAGES_RELEASE_DISPATCH_APP_BOT_ID != '' &&
+      format('{0}', github.event.sender.id) == vars.PAGES_RELEASE_DISPATCH_APP_BOT_ID &&
+      github.event.sender.type == 'Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      deployment: false
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+      version: ${{ steps.verify.outputs.version }}
+      wasm_digest: ${{ steps.verify.outputs.wasm_digest }}
+      build_attempt: ${{ steps.verify.outputs.build_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: 获取只读主工程制品权限
+        id: read_token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ vars.PAGES_SOURCE_READ_APP_ID }}
+          private-key: ${{ secrets.PAGES_SOURCE_READ_APP_PRIVATE_KEY }}
+          owner: OrekiDawson
+          repositories: Antimatter-Dimensions-Hyperfast
+          permission-contents: read
+          permission-actions: read
+          permission-checks: read
+      - name: 验证来源并下载制品
+        id: verify
+        env:
+          GH_TOKEN: ${{ steps.read_token.outputs.token }}
+          SOURCE_REPO: OrekiDawson/Antimatter-Dimensions-Hyperfast
+          SHA: ${{ github.event.client_payload.source_sha }}
+          CI_RUN: ${{ github.event.client_payload.ci_run_id }}
+          BUILD_RUN: ${{ github.event.client_payload.build_run_id }}
+          ARTIFACT_ID: ${{ github.event.client_payload.artifact_id }}
+          ARTIFACT_DIGEST: ${{ github.event.client_payload.artifact_digest }}
+          VERSION: ${{ github.event.client_payload.mod_version }}
+          REQUEST: ${{ github.event.client_payload.request_id }}
+          DELIVERY_KEY: ${{ github.event.client_payload.delivery_key }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[a-f0-9]{40}$ && "$ARTIFACT_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$CI_RUN" =~ ^[1-9][0-9]*$ && "$BUILD_RUN" =~ ^[1-9][0-9]*$ && "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$DELIVERY_KEY" == "$SHA-$ARTIFACT_ID" ]]
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[1-9][0-9]*)?$ ]]
+          [[ "$REQUEST" =~ ^([1-9][0-9]*)-([1-9][0-9]*)$ ]]
+          sender_run="${BASH_REMATCH[1]}"
+          sender_attempt="${BASH_REMATCH[2]}"
+          [[ "$(gh api "repos/$SOURCE_REPO/branches/main" --jq .commit.sha)" == "$SHA" ]]
+
+          verify_run() {
+            gh api "repos/$SOURCE_REPO/actions/runs/$1" |
+              jq -er --arg path ".github/workflows/$2" --arg sha "$SHA" '
+                select(.head_repository.id == 1457557422 and .head_sha == $sha and .head_branch == "main"
+                  and .path == $path and .event == "push" and .conclusion == "success") | .run_attempt
+              '
+          }
+          verify_run "$CI_RUN" ci.yml >/dev/null
+          build_attempt="$(verify_run "$BUILD_RUN" web-static-candidate.yml)"
+          gh api "repos/$SOURCE_REPO/actions/runs/$sender_run/attempts/$sender_attempt" |
+            jq -e --arg sha "$SHA" '
+              .head_repository.id == 1457557422 and .head_branch == "main" and .head_sha == $sha and
+              .path == ".github/workflows/deploy.yml" and (.event | IN("workflow_run", "workflow_dispatch"))
+            ' >/dev/null
+          gh api --paginate --slurp "repos/$SOURCE_REPO/actions/runs/$sender_run/attempts/$sender_attempt/jobs?per_page=100" |
+            jq -e '[.[].jobs[] | select(.name == "验证精确的主干 CI 与发布资格" and .conclusion == "success"
+              and any(.steps[]; .name == "选定同一主线提交的不可变静态制品" and .conclusion == "success"))] |
+              length == 1' >/dev/null
+          approval_name="pages-dispatch-approval-$sender_attempt"
+          approval="$(gh api --paginate --slurp "repos/$SOURCE_REPO/actions/runs/$sender_run/artifacts?per_page=100" |
+            jq -ce --arg name "$approval_name" '
+              [.[].artifacts[] | select(.name == $name)] | select(length == 1) | .[0] |
+              select(.expired == false and (.size_in_bytes | type == "number" and . > 0 and . <= 16384) and
+                (.id | tostring | test("^[1-9][0-9]*$")) and (.digest | test("^sha256:[a-f0-9]{64}$")))
+            ')"
+          approval_id="$(jq -r .id <<< "$approval")"
+          approval_digest="$(jq -r .digest <<< "$approval")"
+          approval_zip="$RUNNER_TEMP/pages-dispatch-approval.zip"
+          gh api "repos/$SOURCE_REPO/actions/artifacts/$approval_id/zip" | head -c 16385 > "$approval_zip"
+          [[ "$(wc -c < "$approval_zip")" -le 16384 ]]
+          printf '%s  %s\n' "${approval_digest#sha256:}" "$approval_zip" | sha256sum --check --status
+          python - "$approval_zip" > "$RUNNER_TEMP/pages-dispatch-approval.json" <<'PY'
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as package:
+              entries = package.infolist()
+              if (len(entries) != 1 or entries[0].filename != "pages-dispatch-approval.json"
+                      or not 0 < entries[0].file_size <= 16384):
+                  sys.exit("Pages 派发批准不是预期的有界单文件归档")
+              sys.stdout.buffer.write(package.read(entries[0]))
+          PY
+          jq -e --arg sha "$SHA" --arg ci "$CI_RUN" --arg build "$BUILD_RUN" \
+            --arg artifact "$ARTIFACT_ID" --arg digest "$ARTIFACT_DIGEST" --arg version "$VERSION" \
+            --arg request "$REQUEST" --arg key "$DELIVERY_KEY" '
+              . == {source_sha:$sha,ci_run_id:$ci,build_run_id:$build,artifact_id:$artifact,
+                artifact_digest:$digest,mod_version:$version,request_id:$request,delivery_key:$key}
+            ' "$RUNNER_TEMP/pages-dispatch-approval.json" >/dev/null
+          gh api --paginate --slurp --method GET "repos/$SOURCE_REPO/commits/$SHA/check-runs" \
+            -f "check_name=Pages deployment request $ARTIFACT_ID" -f filter=all -F per_page=100 |
+            jq -e --arg sha "$SHA" --arg request "$REQUEST" --arg name "Pages deployment request $ARTIFACT_ID" '
+              [.[].check_runs[] | select(.app.id == 15368 and .head_sha == $sha and .name == $name and
+                .external_id == $request and
+                (.status == "in_progress" or (.status == "completed" and .conclusion == "neutral")))] | length == 1
+            ' >/dev/null
+          archive_limit=$((250 * 1024 * 1024))
+          gh api "repos/$SOURCE_REPO/actions/artifacts/$ARTIFACT_ID" |
+            jq -e --arg name "oreki-web-static-$SHA" --arg digest "$ARTIFACT_DIGEST" \
+              --argjson run "$BUILD_RUN" --argjson limit "$archive_limit" '
+                .name == $name and .digest == $digest and .expired == false and .workflow_run.id == $run and
+                (.size_in_bytes | type == "number" and . > 0 and . <= $limit)
+              ' >/dev/null
+          gh api "repos/$SOURCE_REPO/actions/artifacts/$ARTIFACT_ID/zip" |
+            head -c "$((archive_limit + 1))" > "$RUNNER_TEMP/oreki-release.zip"
+          [[ "$(wc -c < "$RUNNER_TEMP/oreki-release.zip")" -le "$archive_limit" ]]
+          python scripts/unpack_static_release.py "$RUNNER_TEMP/oreki-release.zip" "$RUNNER_TEMP/oreki-site" \
+            "$ARTIFACT_DIGEST" "$SHA" "$VERSION" "$BUILD_RUN" "$build_attempt"
+          python scripts/check_pages_staging.py "$RUNNER_TEMP/oreki-site"
+          printf '%s\n' "sha=$SHA" "version=$VERSION" "build_attempt=$build_attempt" \
+            "wasm_digest=$(jq -er .wasm_sha256 "$RUNNER_TEMP/oreki-site/release.json")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ runner.temp }}/oreki-site
+          include-hidden-files: true
+
+  deploy:
+    name: 发布并回读 oreki.net
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 核对生产域名已绑定、强制 HTTPS 且主干未变
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/pages" --jq '{cname,build_type,https_enforced}' |
+            jq -e '.cname == "oreki.net" and .build_type == "workflow" and .https_enforced == true' >/dev/null || {
+              echo '::error::CD BLOCKED：发布仓须绑定 oreki.net、启用 Actions Pages 并强制 HTTPS'
+              exit 1
+            }
+          [[ "$(curl --fail --silent --show-error --connect-timeout 5 --max-time 12 https://api.github.com/repos/OrekiDawson/Antimatter-Dimensions-Hyperfast/branches/main |
+            jq -er .commit.sha)" == "$SHA" ]]
+      - name: 检查同一制品是否已上线
+        id: online
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          WASM_DIGEST: ${{ needs.verify.outputs.wasm_digest }}
+          BUILD_RUN: ${{ github.event.client_payload.build_run_id }}
+          BUILD_ATTEMPT: ${{ needs.verify.outputs.build_attempt }}
+        run: |
+          if bash scripts/check_published_release.sh; then
+            echo 'identical=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/deploy-pages@v5
+        id: pages
+        if: steps.online.outputs.identical != 'true'
+      - name: 比对域名上的版本和 WASM 字节
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          WASM_DIGEST: ${{ needs.verify.outputs.wasm_digest }}
+          BUILD_RUN: ${{ github.event.client_payload.build_run_id }}
+          BUILD_ATTEMPT: ${{ needs.verify.outputs.build_attempt }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 24); do
+            if bash scripts/check_published_release.sh; then
+              printf '### 线上制品字节回读通过\n\n- %s (%s)\n- 完整浏览器验收由主工程发布流程执行。\n' \
+                "$VERSION" "$SHA" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if (( attempt < 24 )); then sleep 5; fi
+          done
+          echo '::error::未能从 oreki.net 读到本次发行制品'
+          exit 1
+
+      - name: 记录已核验的线上制品字节
+        env:
+          REQUEST: ${{ github.event.client_payload.request_id }}
+          DELIVERY_KEY: ${{ github.event.client_payload.delivery_key }}
+          SHA: ${{ needs.verify.outputs.sha }}
+          CI_RUN: ${{ github.event.client_payload.ci_run_id }}
+          BUILD_RUN: ${{ github.event.client_payload.build_run_id }}
+          BUILD_ATTEMPT: ${{ needs.verify.outputs.build_attempt }}
+          ARTIFACT_ID: ${{ github.event.client_payload.artifact_id }}
+          ARTIFACT_DIGEST: ${{ github.event.client_payload.artifact_digest }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          WASM_DIGEST: ${{ needs.verify.outputs.wasm_digest }}
+        run: |
+          set -euo pipefail
+          jq -n --arg request "$REQUEST" --arg delivery_key "$DELIVERY_KEY" --arg sha "$SHA" --arg ci "$CI_RUN" \
+            --arg build "$BUILD_RUN" --arg build_attempt "$BUILD_ATTEMPT" --arg artifact "$ARTIFACT_ID" --arg digest "$ARTIFACT_DIGEST" \
+            --arg version "$VERSION" --arg wasm "$WASM_DIGEST" --arg run "$GITHUB_RUN_ID" \
+            --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{request_id:$request,delivery_key:$delivery_key,source_sha:$sha,ci_run_id:$ci,build_run_id:$build,
+              build_run_attempt:$build_attempt,artifact_id:$artifact,
+              artifact_digest:$digest,version:$version,wasm_sha256:$wasm,pages_run_id:$run,
+              pages_run_attempt:$attempt,site:"https://oreki.net/",verification_scope:"deployed_bytes",cd_status:"PASS"}' \
+            > "$RUNNER_TEMP/pages-delivery-receipt.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pages-delivery-receipt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pages-delivery-receipt.json
+          if-no-files-found: error
+          retention-days: 30

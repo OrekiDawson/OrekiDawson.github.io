@@ -125,6 +125,7 @@ class PagesStagingTests(unittest.TestCase):
         for prefix in (
             '<textarea><svg><g><p><base href="/game/"></textarea>',
             '<title><base href="/game/"><script src="ignored.js"></script></title>',
+            '<style/>a::after { content: \'<base href="/game/">\'; }</style>',
             '<svg><foreignObject><textarea/><base href="/game/"></textarea></foreignObject></svg>',
         ):
             with self.subTest(prefix=prefix):

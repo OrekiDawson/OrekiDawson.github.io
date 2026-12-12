@@ -21,7 +21,7 @@ FOREIGN_BREAKOUT_TAGS = frozenset("""
 
 
 class References(HTMLParser):
-    html_text_elements = {"textarea", "title"}
+    html_text_elements = {"textarea", "title", "style"}
 
     def __init__(self):
         super().__init__()
@@ -40,7 +40,7 @@ class References(HTMLParser):
             self.exit_foreign_content()
         namespace = self.namespaces[-1][1]
         if namespace == "html" and tag in self.html_text_elements:
-            # RCDATA 内的实体内容对静态资源校验无效，只识别匹配的结束标签。
+            # 文本中的伪标签不会请求资源，只识别对应结束标签。
             self.set_cdata_mode(tag)
             return
         if namespace == "html" and tag in {"svg", "math"}:

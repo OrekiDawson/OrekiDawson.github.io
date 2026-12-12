@@ -147,7 +147,7 @@ jobs:
               printf '### 线上回读通过\n\n- %s (%s)\n' "$VERSION" "$SHA" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
-            sleep 5
+            if (( attempt < 24 )); then sleep 5; fi
           done
           echo '::error::未能从 oreki.net 读到本次发行制品'
           exit 1

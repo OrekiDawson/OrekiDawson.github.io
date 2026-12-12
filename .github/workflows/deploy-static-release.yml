@@ -90,6 +90,19 @@ jobs:
             jq -e '[.[].jobs[] | select(.name == "验证精确的主干 CI 与发布资格" and .conclusion == "success"
               and any(.steps[]; .name == "选定同一主线提交的不可变静态制品" and .conclusion == "success"))] |
               length == 1' >/dev/null
+          approval_name="pages-dispatch-approval-$sender_attempt"
+          gh api --paginate --slurp "repos/$SOURCE_REPO/actions/runs/$sender_run/artifacts?per_page=100" |
+            jq -e --arg name "$approval_name" '
+              [.[].artifacts[] | select(.name == $name and .expired == false and
+                (.size_in_bytes | type == "number" and . > 0 and . <= 16384))] | length == 1
+            ' >/dev/null
+          gh run download "$sender_run" --repo "$SOURCE_REPO" --name "$approval_name" --dir "$RUNNER_TEMP/approval"
+          jq -e --arg sha "$SHA" --arg ci "$CI_RUN" --arg build "$BUILD_RUN" \
+            --arg artifact "$ARTIFACT_ID" --arg digest "$ARTIFACT_DIGEST" --arg version "$VERSION" \
+            --arg request "$REQUEST" --arg key "$DELIVERY_KEY" '
+              . == {source_sha:$sha,ci_run_id:$ci,build_run_id:$build,artifact_id:$artifact,
+                artifact_digest:$digest,mod_version:$version,request_id:$request,delivery_key:$key}
+            ' "$RUNNER_TEMP/approval/pages-dispatch-approval.json" >/dev/null
           gh api --paginate --slurp --method GET "repos/$SOURCE_REPO/commits/$SHA/check-runs" \
             -f "check_name=Pages deployment request $ARTIFACT_ID" -f filter=all -F per_page=100 |
             jq -e --arg sha "$SHA" --arg request "$REQUEST" --arg name "Pages deployment request $ARTIFACT_ID" '

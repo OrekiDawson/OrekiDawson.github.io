@@ -99,6 +99,26 @@ class PagesStagingTests(unittest.TestCase):
                 self.assertEqual(validate_site(self.root), [])
                 asset.unlink()
 
+    def test_document_base_after_exiting_foreign_content(self):
+        (self.root / "boot.js").touch()
+        (self.root / "game").mkdir()
+        for prefix in (
+            '<svg><g><img src="/public/icon.png">',
+            '<svg><font color="black">',
+            '<svg><g></br>',
+            '<math><span>',
+        ):
+            with self.subTest(prefix=prefix):
+                (self.root / "index.html").write_text(
+                    prefix + '<base href="/game/"><script src="boot.js"></script>',
+                    encoding="utf-8",
+                )
+                self.assertEqual(validate_site(self.root), ["Missing local HTML asset: boot.js"])
+                asset = self.root / "game" / "boot.js"
+                asset.touch()
+                self.assertEqual(validate_site(self.root), [])
+                asset.unlink()
+
     def test_missing_core_script_fails(self):
         (self.root / "src/main.js").unlink()
         self.assertTrue(validate_site(self.root))

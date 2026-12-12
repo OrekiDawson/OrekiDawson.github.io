@@ -12,6 +12,13 @@ from urllib.parse import unquote, urljoin, urlsplit
 SITE_URL = "https://oreki.net/index.html"
 SITE_ORIGIN = ("https", "oreki.net", 443)
 
+# HTML tree construction exits foreign content for these start tags.
+FOREIGN_BREAKOUT_TAGS = frozenset("""
+    b big blockquote body br center code dd div dl dt em embed
+    h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta nobr ol p pre ruby
+    s small span strong strike sub sup table tt u ul var
+""".split())
+
 
 class References(HTMLParser):
     def __init__(self):
@@ -21,8 +28,14 @@ class References(HTMLParser):
         self.template_depth = 0
         self.namespaces = [("", "html")]
 
+    def exit_foreign_content(self):
+        while self.namespaces[-1][1] != "html":
+            self.namespaces.pop()
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = dict(attrs)
+        if tag in FOREIGN_BREAKOUT_TAGS or (tag == "font" and values.keys() & {"color", "face", "size"}):
+            self.exit_foreign_content()
         namespace = self.namespaces[-1][1]
         if namespace == "html" and tag in {"svg", "math"}:
             self.namespaces.append((tag, tag))
@@ -45,7 +58,9 @@ class References(HTMLParser):
             self.refs.append(values["src"])
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "template" and self.template_depth and self.namespaces[-1][1] == "html":
+        if tag in {"br", "p"}:
+            self.exit_foreign_content()
+        elif tag == "template" and self.template_depth and self.namespaces[-1][1] == "html":
             self.template_depth -= 1
         elif tag == self.namespaces[-1][0]:
             self.namespaces.pop()

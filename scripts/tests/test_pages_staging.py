@@ -104,6 +104,7 @@ class PagesStagingTests(unittest.TestCase):
         (self.root / "game").mkdir()
         for prefix in (
             '<svg><g><img src="/public/icon.png">',
+            '<svg><g><p>',
             '<svg><font color="black">',
             '<svg><g></br>',
             '<math><span>',

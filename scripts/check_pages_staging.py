@@ -19,12 +19,25 @@ class References(HTMLParser):
         self.refs: list[str] = []
         self.base_href: str | None = None
         self.template_depth = 0
+        self.namespaces = [("", "html")]
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = dict(attrs)
-        if tag == "template":
+        namespace = self.namespaces[-1][1]
+        if namespace == "html" and tag in {"svg", "math"}:
+            self.namespaces.append((tag, tag))
+        elif namespace == "svg" and tag in {"foreignobject", "desc", "title"}:
+            self.namespaces.append((tag, "html"))
+        elif namespace == "math" and (
+            tag in {"mi", "mo", "mn", "ms", "mtext"} or
+            (tag == "annotation-xml" and (values.get("encoding") or "").lower() in
+             {"text/html", "application/xhtml+xml"})
+        ):
+            self.namespaces.append((tag, "html"))
+        if namespace == "html" and tag == "template":
             self.template_depth += 1
-        if tag == "base" and not self.template_depth and self.base_href is None and "href" in values:
+        if (namespace == "html" and tag == "base" and not self.template_depth and
+                self.base_href is None and "href" in values):
             self.base_href = values["href"] or ""
         if tag == "link" and values.get("href"):
             self.refs.append(values["href"])
@@ -32,12 +45,14 @@ class References(HTMLParser):
             self.refs.append(values["src"])
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "template" and self.template_depth:
+        if tag == "template" and self.template_depth and self.namespaces[-1][1] == "html":
             self.template_depth -= 1
+        elif tag == self.namespaces[-1][0]:
+            self.namespaces.pop()
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         # HTML 模板不是空元素，开始标签末尾的斜线不会关闭模板。
-        if tag == "template":
+        if tag == "template" and self.namespaces[-1][1] == "html":
             self.handle_starttag(tag, attrs)
         else:
             super().handle_startendtag(tag, attrs)
